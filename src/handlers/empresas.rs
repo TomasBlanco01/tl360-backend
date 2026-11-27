@@ -321,8 +321,9 @@ fn normalizar_etiquetas(valor: &Option<Vec<String>>) -> AppResult<Option<Vec<Str
     Ok(Some(salida))
 }
 
-/// Sin `limit` se devuelve el catálogo completo (hasta este tope) por compatibilidad con el front actual.
-const LIMITE_MAXIMO: i64 = 5000;
+/// Sin `limit` (bandeja de pendientes, comercios del dueño, favoritos por `ids`) se devuelven hasta
+/// 100: el catálogo completo pesaba 2,6 MB. El listado y el panel siempre paginan con `limit`.
+const LIMITE_MAXIMO: i64 = 100;
 
 const ORDEN_LISTADO: &str = "ORDER BY e.verificado DESC, e.turnos_habilitados DESC, e.id";
 
@@ -400,7 +401,7 @@ fn sinonimos_busqueda(palabra: &str) -> &'static [&'static str] {
             "color",
         ],
         "barberia" => &["barberia", "peluqueria", "corte", "barba", "fade"],
-        "corte" => &["peluqueria", "barberia", "corte", "pelo"],
+        "corte" | "cortar" | "cortarme" => &["peluqueria", "barberia", "corte", "pelo"],
         "pelo" => &["peluqueria", "barberia", "pelo", "color"],
         "barba" => &["barberia", "barba", "fade"],
         "fade" => &["barberia", "fade", "corte"],
@@ -425,10 +426,13 @@ fn sinonimos_busqueda(palabra: &str) -> &'static [&'static str] {
     }
 }
 
-/// Palabras que no aportan a la búsqueda ("corte de pelo" no debe buscar "de" en todos lados).
-const PALABRAS_VACIAS: [&str; 16] = [
+/// Palabras que no aportan a la búsqueda ("corte de pelo" no debe buscar "de" en todos lados), y las
+/// de intención de una frase ("quiero cortarme el pelo" no debe traer "Porque Te Quiero Tanto").
+const PALABRAS_VACIAS: &[&str] = &[
     "de", "del", "la", "las", "el", "los", "un", "una", "con", "para", "por", "en", "y", "o", "a",
-    "al",
+    "al", "me", "mi", "que", "quiero", "queria", "busco", "buscando", "necesito", "donde", "hay",
+    "algun", "alguna", "alguien", "cerca", "abierto", "abierta", "hoy", "ahora", "comprar",
+    "hacer", "hacerme",
 ];
 
 /// Términos de búsqueda, con un prefijo que dice cómo se buscan:
@@ -496,13 +500,34 @@ fn coincide_termino(columna: &str) -> String {
 /// números de parámetro de cada consulta. Requiere `empresa e LEFT JOIN rubro r`.
 fn filtro_directorio(p_busqueda: u8, p_rubro: u8, p_etiquetas: u8) -> String {
     let norm = |col: &str| format!("translate(lower({col}), 'áéíóúüñ', 'aeiouun')");
+    let en_nombre = coincide_termino(&norm("e.nombre"));
+    let en_rubro = coincide_termino(&norm("COALESCE(r.nombre, '')"));
+    // En la descripción solo se busca lo que escribió el usuario: un sinónimo como "parrilla"
+    // aparece en herrerías que las fabrican y no debe traerlas al buscar "comida".
+    let en_descripcion = format!(
+        "(left(buscado.termino, 1) <> '=' AND {})",
+        coincide_termino(&norm("COALESCE(e.descripcion, '')"))
+    );
+    // Los signos se comparan como espacio ("wi-fi") y también pegados ("wifi"), igual que se
+    // normaliza lo que escribe el usuario: las dos encuentran "Wi-Fi gratis".
+    let en_etiqueta = format!(
+        "({} OR {})",
+        coincide_termino(&format!(
+            "regexp_replace({}, '[^a-z0-9 ]', ' ', 'g')",
+            norm("et.nombre")
+        )),
+        coincide_termino(&format!(
+            "regexp_replace({}, '[^a-z0-9 ]', '', 'g')",
+            norm("et.nombre")
+        )),
+    );
     format!(
         "(${p_busqueda}::text[] IS NULL OR EXISTS ( \
              SELECT 1 FROM unnest(${p_busqueda}::text[]) AS buscado(termino) \
-             WHERE {} OR {} OR {} \
+             WHERE {en_nombre} OR {en_rubro} OR {en_descripcion} \
                 OR EXISTS ( \
                     SELECT 1 FROM empresa_etiqueta ee JOIN etiqueta et ON et.id = ee.etiqueta_id \
-                    WHERE ee.empresa_id = e.id AND left(buscado.termino, 1) <> '=' AND {} \
+                    WHERE ee.empresa_id = e.id AND left(buscado.termino, 1) <> '=' AND {en_etiqueta} \
                 ) \
          )) \
          AND (${p_rubro}::int4 IS NULL OR e.rubro_id = ${p_rubro}) \
@@ -512,28 +537,7 @@ fn filtro_directorio(p_busqueda: u8, p_rubro: u8, p_etiquetas: u8) -> String {
                  SELECT 1 FROM empresa_etiqueta ee JOIN etiqueta et ON et.id = ee.etiqueta_id \
                  WHERE ee.empresa_id = e.id AND lower(et.nombre) = lower(pedida.nombre) \
              ) \
-         ))",
-        coincide_termino(&norm("e.nombre")),
-        coincide_termino(&norm("COALESCE(r.nombre, '')")),
-        // En la descripción solo se busca lo que escribió el usuario: un sinónimo como "parrilla"
-        // aparece en herrerías que las fabrican y no debe traerlas al buscar "comida".
-        format!(
-            "(left(buscado.termino, 1) <> '=' AND {})",
-            coincide_termino(&norm("COALESCE(e.descripcion, '')"))
-        ),
-        // Los signos se comparan como espacio ("wi-fi") y también pegados ("wifi"), igual que se
-        // normaliza lo que escribe el usuario: las dos encuentran "Wi-Fi gratis".
-        format!(
-            "({} OR {})",
-            coincide_termino(&format!(
-                "regexp_replace({}, '[^a-z0-9 ]', ' ', 'g')",
-                norm("et.nombre")
-            )),
-            coincide_termino(&format!(
-                "regexp_replace({}, '[^a-z0-9 ]', '', 'g')",
-                norm("et.nombre")
-            )),
-        ),
+         ))"
     )
 }
 
@@ -648,7 +652,7 @@ pub async fn get_empresas_by_rubro(
 
 /// La ficha pública se comparte por slug (`/comercios/peluqueria-central`), pero las
 /// operaciones internas siguen usando el ID numérico. Aceptamos ambos en las lecturas.
-async fn resolver_empresa_id(db: &PgPool, id_o_slug: &str) -> AppResult<i32> {
+pub(crate) async fn resolver_empresa_id(db: &PgPool, id_o_slug: &str) -> AppResult<i32> {
     let criterio = id_o_slug.trim();
     if criterio.is_empty() {
         return Err(AppError::NotFound("Empresa no encontrada".into()));
@@ -1352,11 +1356,17 @@ pub struct TurnoRecibido {
     cliente_nombre: String,
     /// Canal de contacto: el correo de la cuenta o el que dejó la persona al agendar sin cuenta.
     cliente_email: Option<String>,
+    /// Igual que el correo: el de la cuenta o el que dejó al agendar sin cuenta (para WhatsApp).
+    cliente_telefono: Option<String>,
     /// 'online' (reserva del cliente) o 'mostrador' (lo cargó el comercio, sin cuenta).
     origen: String,
     nota: Option<String>,
     /// true si el comercio lo cargó a mano para alguien sin cuenta (origen 'mostrador').
     sin_cuenta: bool,
+    servicio: Option<String>,
+    profesional: Option<String>,
+    /// La del servicio; NULL si dura un paso de la grilla del comercio.
+    duracion_min: Option<i32>,
 }
 
 /// Turnos próximos de un comercio, para su dueño (o un superadmin). Los cancelados no se listan.
@@ -1370,9 +1380,14 @@ pub async fn get_turnos_empresa(
         "SELECT t.id, t.fecha, t.hora, et.nombre AS estado, \
                 COALESCE(u.nombre, t.cliente_nombre)::text AS cliente_nombre, \
                 COALESCE(u.email, t.cliente_email)::text AS cliente_email, \
-                t.origen, t.nota, (t.origen = 'mostrador') AS sin_cuenta \
+                COALESCE(u.telefono, t.cliente_telefono)::text AS cliente_telefono, \
+                t.origen, t.nota, (t.origen = 'mostrador') AS sin_cuenta, \
+                s.nombre::text AS servicio, p.nombre::text AS profesional, \
+                t.duracion_min::int4 AS duracion_min \
          FROM turno t JOIN estado_turno et ON et.id = t.estado_turno_id \
          LEFT JOIN usuario u ON u.id = t.usuario_id \
+         LEFT JOIN servicio s ON s.id = t.servicio_id \
+         LEFT JOIN profesional p ON p.id = t.profesional_id \
          WHERE t.empresa_id = $1 AND et.nombre <> 'cancelado' AND t.fecha >= $2 \
          ORDER BY t.fecha, t.hora",
     )

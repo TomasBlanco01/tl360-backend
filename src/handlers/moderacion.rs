@@ -250,8 +250,12 @@ async fn avisar_superadmins(state: &AppState, titulo: &str, cuerpo: &str, url: &
 #[derive(Deserialize)]
 pub struct ReporteRequest {
     descripcion: String,
+    /// Pedido de titularidad de una ficha sin dueño; la descripción cuenta cómo comprobarlo.
+    #[serde(default)]
+    reclamo: bool,
 }
 /// Cualquier usuario con sesión puede reportar una ficha (datos falsos, cerrada, ofensiva, etc.).
+/// Un comerciante también puede reclamar una ficha sin dueño: el superadmin la aprueba aparte.
 pub async fn crear_reporte(
     user: CurrentUser,
     State(state): State<AppState>,
@@ -265,11 +269,23 @@ pub async fn crear_reporte(
             "La descripción debe tener entre 5 y 500 caracteres".into(),
         ));
     }
-    let empresa = sqlx::query_scalar::<_, String>("SELECT nombre FROM empresa WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound("Empresa no encontrada".into()))?;
+    let (empresa, dueno) = sqlx::query_as::<_, (String, Option<i32>)>(
+        "SELECT nombre, usuario_id FROM empresa WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Empresa no encontrada".into()))?;
+    if body.reclamo {
+        if user.rol != "admin" {
+            return Err(AppError::Forbidden(
+                "Solo una cuenta de comercio puede reclamar una ficha".into(),
+            ));
+        }
+        if dueno.is_some() {
+            return Err(AppError::Conflict("Este comercio ya tiene dueño".into()));
+        }
+    }
     // Evita que una misma persona llene la bandeja con el mismo comercio.
     let pendiente: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM reporte WHERE empresa_id = $1 AND usuario_id = $2 AND NOT resuelto)",
@@ -284,11 +300,14 @@ pub async fn crear_reporte(
         ));
     }
     // reporte_pendiente_uq cubre la carrera entre dos envíos simultáneos que pasaron la consulta.
-    sqlx::query("INSERT INTO reporte (empresa_id, usuario_id, descripcion) VALUES ($1, $2, $3)")
-        .bind(id)
-        .bind(user.id)
-        .bind(descripcion)
-        .execute(&state.db)
+    sqlx::query(
+        "INSERT INTO reporte (empresa_id, usuario_id, descripcion, es_reclamo) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(id)
+    .bind(user.id)
+    .bind(descripcion)
+    .bind(body.reclamo)
+    .execute(&state.db)
         .await
         .map_err(|e| match &e {
             sqlx::Error::Database(d) if d.code().as_deref() == Some("23505") => AppError::Conflict(
@@ -296,16 +315,19 @@ pub async fn crear_reporte(
             ),
             _ => AppError::Db(e),
         })?;
-    avisar_superadmins(
-        &state,
-        "Nuevo reporte de comercio",
-        &format!("{empresa}: {descripcion}"),
-        "/admin",
-    )
-    .await;
-    Ok(Json(
-        json!({ "message": "Reporte enviado. Gracias por avisarnos." }),
-    ))
+    let (titulo, mensaje) = if body.reclamo {
+        (
+            "Nuevo reclamo de comercio",
+            "Pedido enviado. Te avisamos cuando lo revisemos.",
+        )
+    } else {
+        (
+            "Nuevo reporte de comercio",
+            "Reporte enviado. Gracias por avisarnos.",
+        )
+    };
+    avisar_superadmins(&state, titulo, &format!("{empresa}: {descripcion}"), "/admin").await;
+    Ok(Json(json!({ "message": mensaje })))
 }
 
 #[derive(FromRow, Serialize)]
@@ -315,6 +337,7 @@ pub struct ReporteAdmin {
     empresa_nombre: String,
     usuario_nombre: Option<String>,
     descripcion: String,
+    es_reclamo: bool,
     resuelto: bool,
     creado_en: DateTime<Utc>,
 }
@@ -332,7 +355,7 @@ pub async fn listar_reportes(
 ) -> AppResult<Json<Vec<ReporteAdmin>>> {
     exigir_superadmin(&user)?;
     let rows = sqlx::query_as::<_, ReporteAdmin>(
-        "SELECT r.id, r.empresa_id, e.nombre AS empresa_nombre, u.nombre AS usuario_nombre, r.descripcion, r.resuelto, r.creado_en \
+        "SELECT r.id, r.empresa_id, e.nombre AS empresa_nombre, u.nombre AS usuario_nombre, r.descripcion, r.es_reclamo, r.resuelto, r.creado_en \
          FROM reporte r JOIN empresa e ON e.id = r.empresa_id LEFT JOIN usuario u ON u.id = r.usuario_id \
          WHERE ($1 OR NOT r.resuelto) ORDER BY r.resuelto, r.creado_en DESC LIMIT 200",
     )
@@ -357,4 +380,48 @@ pub async fn resolver_reporte(
         return Err(AppError::NotFound("Reporte no encontrado".into()));
     }
     Ok(Json(json!({ "message": "Reporte resuelto" })))
+}
+
+/// Aprueba un reclamo: la ficha pasa al comerciante que lo pidió, solo si sigue sin dueño.
+pub async fn aprobar_reclamo(
+    user: CurrentUser,
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+) -> AppResult<Json<Value>> {
+    exigir_superadmin(&user)?;
+    let mut tx = state.db.begin().await?;
+    let (dueno_id, empresa) = sqlx::query_as::<_, (i32, String)>(
+        "UPDATE empresa e SET usuario_id = r.usuario_id FROM reporte r \
+         JOIN usuario u ON u.id = r.usuario_id AND u.rol = 'admin' \
+         WHERE r.id = $1 AND r.es_reclamo AND NOT r.resuelto \
+           AND e.id = r.empresa_id AND e.usuario_id IS NULL \
+         RETURNING r.usuario_id, e.nombre",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| {
+        AppError::Conflict(
+            "El reclamo ya no se puede aprobar: el comercio tiene dueño o la cuenta cambió".into(),
+        )
+    })?;
+    sqlx::query("UPDATE reporte SET resuelto = true WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let cuerpo = format!("Ya podés administrar {empresa} desde tu panel.");
+    state
+        .push
+        .enviar_a_usuario(
+            &state.db,
+            dueno_id,
+            &crate::push::Notificacion {
+                titulo: "Aprobamos tu reclamo",
+                cuerpo: &cuerpo,
+                url: "/negocio",
+            },
+        )
+        .await;
+    Ok(Json(json!({ "message": "Reclamo aprobado" })))
 }

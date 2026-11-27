@@ -9,9 +9,10 @@ Backend real que pide la SRS (sección 5, Restricciones). Reemplaza al puente en
 - **API** (`src/handlers`): auth (registro, login, recuperación de contraseña), usuarios, rubros,
   comercios (búsqueda paginada, teléfonos, redes, fotos, horarios editables, calificaciones, etiquetas RF-18),
   verificación comercial con CUIT (RF-15), turnos online y de mostrador, resumen del comercio,
-  favoritos, publicidades y difusiones con aprobación (RF-06).
+  favoritos, publicidades y difusiones con aprobación (RF-06), servicios y profesionales de cada comercio
+  e imágenes subidas (comprimidas en el navegador y guardadas en la base).
 - **Esquema** (`migrations/`, modelo v2 desde la `0015`; la `0016` renombra restricciones e índices y
-  deja `lat`/`lng` en `DECIMAL(9,6)`): 19 tablas en singular, textos de largo conocido como `VARCHAR(N)`
+  deja `lat`/`lng` en `DECIMAL(9,6)`; la `0020` suma `imagen`, `servicio` y `profesional`): 22 tablas en singular, textos de largo conocido como `VARCHAR(N)`
   (el mismo máximo que valida la API), claves foráneas en todas las relaciones y las reglas de negocio
   impuestas en la base: turno único por horario (RF-03), un titular por turno según su `origen`
   (`online` o `mostrador`), un solo rubro por comercio (`empresa.rubro_id`), dueño en
@@ -105,12 +106,13 @@ levantarlo con `pg_ctl`, que baja los permisos, y después basta con volver a co
 DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5433/tl360?sslmode=disable" cargo test
 ```
 
-- **50 unitarias** (sin base de datos): reglas de agenda (grilla, cierre, día sin atención, anticipación de
+- **53 unitarias** (sin base de datos): reglas de agenda (grilla, cierre, día sin atención, anticipación de
   cancelación), validaciones (incluidos los largos máximos de cada `VARCHAR(N)`), JWT (vencido, otro secreto,
   `alg=none`), límite de intentos, parseo de horarios, franjas superpuestas, composición de los correos, cifrado
   Web Push (RFC 8188/8291), VAPID, allowlist de endpoints push, período del resumen del comercio,
-  normalización/límites de etiquetas RF-18 y rango de anticipación del recordatorio RF-03.
-- **84 de integración** (`tests/api.rs`): cada test crea una base PostgreSQL propia con las migraciones aplicadas
+  normalización/límites de etiquetas RF-18, rango de anticipación del recordatorio RF-03, duración de un servicio
+  antes del cierre y tipo de imagen por su firma.
+- **91 de integración** (`tests/api.rs`): cada test crea una base PostgreSQL propia con las migraciones aplicadas
   (`#[sqlx::test]`) y llama a la API real: registro y login, verificación de email (RF-01, vencimiento 1 h y
   reenvío que invalida el anterior), Mis datos (perfil y contraseña), bloqueo de turnos sin verificar,
   verificación comercial con CUIT y rechazo con motivo (RF-15), turnos de mostrador con nota (RF-04),
@@ -119,7 +121,9 @@ DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5433/tl360?sslmode=disable"
   cancelación (cliente y dueño, RF-05), calificaciones por turno (RF-13), favoritos, publicidades con aprobación y
   difusiones por el canal público (RF-06), resumen del comercio por período, suscripciones push, recordatorios
   (incluida la anticipación configurable por cliente, RF-03), orden por cercanía y apertura (RF-07), etiquetas
-  (filtro AND, alias, reemplazo y vaciado, RF-18), restricciones del esquema y ausencia de nombres del modelo anterior.
+  (filtro AND, alias, reemplazo y vaciado, RF-18), servicios y profesionales (alta, edición y baja lógica; cada
+  servicio ocupa su duración en la agenda de su profesional), imágenes subidas (tipo y caché), restricciones del
+  esquema y ausencia de nombres del modelo anterior.
 - `tools/smoke.mjs`, `tools/audit.mjs` y `tools/vapid.mjs`: los dos primeros prueban un servidor ya levantado
   (`npm run smoke`, `node audit.mjs`; `API=http://...` cambia el destino) sin dejar los datos modificados. No suponen
   un tamaño de catálogo: eligen el comercio de `negocio@demo.com`, un rubro con comercios y un día y hora en que
@@ -218,6 +222,18 @@ DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5433/tl360?sslmode=disable"
   reemplaza la anterior y, si no se envía, se conserva. Si ningún teléfono viene con `principal: true`, el
   principal es el primero; `PUT /empresas/:id/telefonos` reemplaza solo la lista de teléfonos. Un número
   inválido o repetido, dos principales, una red desconocida o repetida o una URL que no sea http(s) responden 400.
+- **Servicios y profesionales:** `GET /empresas/:id/servicios` (por id o slug) devuelve
+  `{ servicios: [{ id, nombre, duracion_min, precio }], profesionales: [{ id, nombre }] }` activos.
+  `PUT /empresas/:id/servicios` (dueño o superadmin) reemplaza las dos listas: actualiza las que traen `id`, crea
+  las nuevas y da de baja (`activo = false`) las que faltan, para no perder el historial de turnos. Hasta 50 de
+  cada uno; duración de 5 a 480 min y precio en pesos. Al reservar (`POST /turnos` o el mostrador) se puede mandar
+  `servicio_id` (obligatorio si el comercio tiene servicios) y `profesional_id`: el turno ocupa la duración del
+  servicio y no puede superponerse con otro del mismo profesional; sin profesional se asigna el primero libre.
+  Las reservas del mismo comercio se serializan con `SELECT ... FOR UPDATE`.
+- **Imágenes:** `POST /imagenes` (con sesión, cuerpo crudo `image/webp`, `jpeg` o `png` de hasta 256 KB,
+  60 por hora por usuario) guarda la imagen en `imagen.datos` (`BYTEA`) y devuelve `{ id }`; el tipo se valida
+  por la firma del archivo, no por el encabezado. `GET /imagenes/:id` la sirve con caché de un año. El front
+  la achica a 1280 px y la pasa a WebP antes de subirla, y guarda la URL en la foto, publicidad o difusión.
 - **`PUT /empresas/:id`** reemplaza `slogan` y `duracion_turno_min` si no se envían; `telefonos`,
   `redes_sociales`, `fotos`, `turnos_habilitados`, `descripcion`, `etiquetas` y `usuario_id` se conservan si faltan.
 - **Permisos:** un pedido sin sesión responde 401; con sesión pero sin permiso, 403 con el mensaje

@@ -21,16 +21,18 @@ pub fn nombre_dia(fecha: NaiveDate) -> &'static str {
     }
 }
 
-fn minutos(t: NaiveTime) -> i32 {
+pub fn minutos(t: NaiveTime) -> i32 {
     (t.hour() * 60 + t.minute()) as i32
 }
 
 /// Un turno es válido si el comercio atiende ese día, el horario cae dentro de una franja,
 /// entra completo antes del cierre y coincide con la grilla (inicio de franja + múltiplos del paso).
+/// `duracion_min` es la del servicio elegido; sin servicio, el turno dura un paso de la grilla.
 pub fn validar_slot(
     fecha: NaiveDate,
     hora: NaiveTime,
     paso_min: Option<i32>,
+    duracion_min: Option<i32>,
     franjas_del_dia: &[(NaiveTime, NaiveTime)],
     ahora: NaiveDateTime,
 ) -> Result<(), String> {
@@ -44,11 +46,12 @@ pub fn validar_slot(
         ));
     }
     let paso = paso_min.filter(|p| *p > 0).unwrap_or(PASO_POR_DEFECTO_MIN);
+    let duracion = duracion_min.filter(|d| *d > 0).unwrap_or(paso);
     let m = minutos(hora);
     let encaja = hora.second() == 0
         && franjas_del_dia.iter().any(|(ini, fin)| {
             let (i, f) = (minutos(*ini), minutos(*fin));
-            m >= i && m + paso <= f && (m - i) % paso == 0
+            m >= i && m + duracion <= f && (m - i) % paso == 0
         });
     if encaja {
         Ok(())
@@ -113,7 +116,7 @@ mod tests {
     fn acepta_horarios_de_la_grilla() {
         for h in [t(9, 0), t(9, 30), t(11, 30), t(16, 0), t(19, 30)] {
             assert!(
-                validar_slot(lunes(), h, Some(30), &franjas(), ahora()).is_ok(),
+                validar_slot(lunes(), h, Some(30), None, &franjas(), ahora()).is_ok(),
                 "{h}"
             );
         }
@@ -121,7 +124,7 @@ mod tests {
 
     #[test]
     fn rechaza_dias_sin_atencion() {
-        let e = validar_slot(lunes(), t(10, 0), Some(30), &[], ahora()).unwrap_err();
+        let e = validar_slot(lunes(), t(10, 0), Some(30), None, &[], ahora()).unwrap_err();
         assert!(e.contains("no atiende"), "{e}");
     }
 
@@ -129,7 +132,7 @@ mod tests {
     fn rechaza_fuera_de_franja() {
         for h in [t(3, 0), t(8, 30), t(12, 0), t(13, 0), t(20, 0), t(23, 30)] {
             assert!(
-                validar_slot(lunes(), h, Some(30), &franjas(), ahora()).is_err(),
+                validar_slot(lunes(), h, Some(30), None, &franjas(), ahora()).is_err(),
                 "{h}"
             );
         }
@@ -137,39 +140,48 @@ mod tests {
 
     #[test]
     fn rechaza_horarios_desalineados() {
-        assert!(validar_slot(lunes(), t(9, 7), Some(30), &franjas(), ahora()).is_err());
-        assert!(validar_slot(lunes(), t(9, 15), Some(30), &franjas(), ahora()).is_err());
-        assert!(validar_slot(lunes(), t(9, 15), Some(15), &franjas(), ahora()).is_ok());
+        assert!(validar_slot(lunes(), t(9, 7), Some(30), None, &franjas(), ahora()).is_err());
+        assert!(validar_slot(lunes(), t(9, 15), Some(30), None, &franjas(), ahora()).is_err());
+        assert!(validar_slot(lunes(), t(9, 15), Some(15), None, &franjas(), ahora()).is_ok());
     }
 
     #[test]
     fn el_turno_debe_terminar_antes_del_cierre() {
         // turnos de 45 min desde las 09:00: 09:00, 09:45, 10:30, 11:15 (termina 12:00); 11:30 no entra
-        assert!(validar_slot(lunes(), t(11, 15), Some(45), &franjas(), ahora()).is_ok());
-        assert!(validar_slot(lunes(), t(11, 30), Some(45), &franjas(), ahora()).is_err());
+        assert!(validar_slot(lunes(), t(11, 15), Some(45), None, &franjas(), ahora()).is_ok());
+        assert!(validar_slot(lunes(), t(11, 30), Some(45), None, &franjas(), ahora()).is_err());
         // la grilla arranca en el inicio de CADA franja, no a las 00:00
-        assert!(validar_slot(lunes(), t(16, 45), Some(45), &franjas(), ahora()).is_ok());
+        assert!(validar_slot(lunes(), t(16, 45), Some(45), None, &franjas(), ahora()).is_ok());
     }
 
     #[test]
     fn sin_duracion_usa_el_paso_por_defecto() {
-        assert!(validar_slot(lunes(), t(9, 30), None, &franjas(), ahora()).is_ok());
-        assert!(validar_slot(lunes(), t(9, 15), None, &franjas(), ahora()).is_err());
-        assert!(validar_slot(lunes(), t(9, 30), Some(0), &franjas(), ahora()).is_ok());
+        assert!(validar_slot(lunes(), t(9, 30), None, None, &franjas(), ahora()).is_ok());
+        assert!(validar_slot(lunes(), t(9, 15), None, None, &franjas(), ahora()).is_err());
+        assert!(validar_slot(lunes(), t(9, 30), Some(0), None, &franjas(), ahora()).is_ok());
     }
 
     #[test]
     fn rechaza_el_pasado() {
         let hoy = d(2026, 10, 5);
-        assert!(validar_slot(hoy, t(9, 0), Some(30), &franjas(), ahora()).is_ok());
-        assert!(validar_slot(hoy, t(8, 0), Some(30), &[(t(8, 0), t(12, 0))], ahora()).is_err());
-        assert!(validar_slot(d(2020, 1, 6), t(9, 0), Some(30), &franjas(), ahora()).is_err());
+        assert!(validar_slot(hoy, t(9, 0), Some(30), None, &franjas(), ahora()).is_ok());
+        assert!(validar_slot(hoy, t(8, 0), Some(30), None, &[(t(8, 0), t(12, 0))], ahora()).is_err());
+        assert!(validar_slot(d(2020, 1, 6), t(9, 0), Some(30), None, &franjas(), ahora()).is_err());
+    }
+
+    #[test]
+    fn un_servicio_largo_debe_entrar_antes_del_cierre() {
+        // grilla de 30 min, servicio de 90: a las 10:30 termina 12:00 (entra), a las 11:00 no
+        assert!(validar_slot(lunes(), t(10, 30), Some(30), Some(90), &franjas(), ahora()).is_ok());
+        assert!(validar_slot(lunes(), t(11, 0), Some(30), Some(90), &franjas(), ahora()).is_err());
+        // la grilla sigue siendo la del comercio aunque el servicio dure otra cosa
+        assert!(validar_slot(lunes(), t(9, 15), Some(30), Some(45), &franjas(), ahora()).is_err());
     }
 
     #[test]
     fn rechaza_segundos_sueltos() {
         let raro = NaiveTime::from_hms_opt(9, 30, 15).unwrap();
-        assert!(validar_slot(lunes(), raro, Some(30), &franjas(), ahora()).is_err());
+        assert!(validar_slot(lunes(), raro, Some(30), None, &franjas(), ahora()).is_err());
     }
 
     #[test]

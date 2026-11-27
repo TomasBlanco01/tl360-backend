@@ -10,7 +10,7 @@ use sqlx::FromRow;
 use crate::auth_extractor::{require_role, CurrentUser};
 use crate::errors::{AppError, AppJson, AppResult};
 use crate::state::AppState;
-use crate::validation::{email_valido, nombre_valido, password_valida};
+use crate::validation::{email_valido, nombre_valido, password_valida, telefono_valido};
 
 #[derive(FromRow, Serialize)]
 pub struct UsuarioPublico {
@@ -75,6 +75,8 @@ pub struct PerfilRequest {
     email: Option<String>,
     password_actual: Option<String>,
     password_nueva: Option<String>,
+    /// Opcional: el comercio lo usa para recordar el turno por WhatsApp. Vacío lo borra.
+    telefono: Option<String>,
 }
 
 #[derive(FromRow, Serialize)]
@@ -84,9 +86,64 @@ pub struct Perfil {
     email: String,
     rol: String,
     email_verificado: bool,
+    telefono: Option<String>,
 }
 
-/// Mis datos (clientes y dueños): cambia nombre y correo, o la contraseña con la actual.
+#[derive(Deserialize)]
+pub struct EliminarCuenta {
+    password: String,
+}
+
+/// Derecho de supresión (Ley 25.326): el usuario borra su cuenta confirmando la contraseña.
+/// Sus turnos futuros se cancelan (el horario se libera) y los pasados quedan en la agenda del
+/// comercio como "Cuenta eliminada", sin nombre ni correo. Sus comercios quedan sin dueño (la ficha
+/// sigue publicada) y se borran sus calificaciones, favoritos, suscripciones push y tokens.
+pub async fn eliminar_cuenta(
+    user: CurrentUser,
+    State(state): State<AppState>,
+    AppJson(body): AppJson<EliminarCuenta>,
+) -> AppResult<Json<Value>> {
+    if user.rol == "superadmin" {
+        return Err(AppError::BadRequest(
+            "La cuenta de administración de la plataforma no se puede eliminar desde acá".into(),
+        ));
+    }
+    let hash = sqlx::query_scalar::<_, String>("SELECT contrasena_hash FROM usuario WHERE id = $1")
+        .bind(user.id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Usuario no encontrado".into()))?;
+    if !bcrypt::verify(&body.password, &hash)? {
+        return Err(AppError::BadRequest("La contraseña no es correcta".into()));
+    }
+    let ahora = crate::agenda::ahora_local();
+    let mut tx = state.db.begin().await?;
+    sqlx::query(
+        "UPDATE turno SET estado_turno_id = 2 \
+         WHERE usuario_id = $1 AND estado_turno_id = 1 AND (fecha + hora) > $2",
+    )
+    .bind(user.id)
+    .bind(ahora)
+    .execute(&mut *tx)
+    .await?;
+    // turno_origen_ck: un turno sin cuenta es de mostrador y lleva un nombre.
+    sqlx::query(
+        "UPDATE turno SET usuario_id = NULL, origen = 'mostrador', \
+                cliente_nombre = 'Cuenta eliminada', cliente_email = NULL, cliente_telefono = NULL \
+         WHERE usuario_id = $1",
+    )
+    .bind(user.id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM usuario WHERE id = $1")
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "message": "Tu cuenta fue eliminada" })))
+}
+
+/// Mis datos (clientes y dueños): cambia nombre, correo y teléfono, o la contraseña con la actual.
 /// Un correo nuevo vuelve a exigir verificación (RF-01) y se le manda el enlace.
 pub async fn actualizar_perfil(
     user: CurrentUser,
@@ -94,7 +151,7 @@ pub async fn actualizar_perfil(
     AppJson(body): AppJson<PerfilRequest>,
 ) -> AppResult<Json<Perfil>> {
     let cambia_clave = body.password_actual.is_some() || body.password_nueva.is_some();
-    let cambia_datos = body.nombre.is_some() || body.email.is_some();
+    let cambia_datos = body.nombre.is_some() || body.email.is_some() || body.telefono.is_some();
     if !cambia_clave && !cambia_datos {
         return Err(AppError::BadRequest("No hay datos para actualizar".into()));
     }
@@ -154,10 +211,21 @@ pub async fn actualizar_perfil(
             correo_nuevo = Some(email.to_string());
         }
     }
+    if let Some(telefono) = &body.telefono {
+        let telefono = telefono.trim();
+        if !telefono.is_empty() {
+            telefono_valido(telefono)?;
+        }
+        sqlx::query("UPDATE usuario SET telefono = NULLIF($1, '') WHERE id = $2")
+            .bind(telefono)
+            .bind(user.id)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
 
     let perfil = sqlx::query_as::<_, Perfil>(
-        "SELECT id, nombre, email, rol, email_verificado FROM usuario WHERE id = $1",
+        "SELECT id, nombre, email, rol, email_verificado, telefono FROM usuario WHERE id = $1",
     )
     .bind(user.id)
     .fetch_one(&state.db)

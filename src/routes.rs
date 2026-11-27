@@ -4,8 +4,8 @@ use axum::{
 };
 
 use crate::handlers::{
-    auth, difusiones, empresas, favoritos, health, moderacion, publicidades, push, resumen, rubros,
-    turnos, usuarios,
+    auth, difusiones, empresas, favoritos, health, imagenes, moderacion, publicidades, push,
+    resumen, rubros, servicios, turnos, usuarios,
 };
 use crate::state::AppState;
 
@@ -29,6 +29,7 @@ pub fn build(state: AppState) -> Router {
                     get(usuarios::get_usuarios).post(usuarios::crear_usuario),
                 )
                 .route("/yo", put(usuarios::actualizar_perfil))
+                .route("/yo/eliminar", post(usuarios::eliminar_cuenta))
                 .route("/:id", put(usuarios::gestionar_usuario))
                 .route(
                     "/yo/recordatorio",
@@ -59,6 +60,10 @@ pub fn build(state: AppState) -> Router {
                 )
                 .route("/:id/horarios", put(empresas::update_horarios_empresa))
                 .route(
+                    "/:id/servicios",
+                    get(servicios::get_oferta).put(servicios::update_oferta),
+                )
+                .route(
                     "/:id/turnos",
                     get(empresas::get_turnos_empresa).post(turnos::cargar_turno),
                 )
@@ -82,6 +87,12 @@ pub fn build(state: AppState) -> Router {
                 ),
         )
         .nest(
+            "/imagenes",
+            Router::new()
+                .route("/", post(imagenes::subir))
+                .route("/:id", get(imagenes::ver)),
+        )
+        .nest(
             "/publicidades",
             Router::new()
                 .route("/", get(publicidades::listar).post(publicidades::crear))
@@ -99,7 +110,8 @@ pub fn build(state: AppState) -> Router {
             "/reportes",
             Router::new()
                 .route("/", get(moderacion::listar_reportes))
-                .route("/:id/resolver", put(moderacion::resolver_reporte)),
+                .route("/:id/resolver", put(moderacion::resolver_reporte))
+                .route("/:id/aprobar-reclamo", put(moderacion::aprobar_reclamo)),
         )
         .nest(
             "/push",

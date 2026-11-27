@@ -57,7 +57,7 @@ pub fn espera_legible(d: Duration) -> String {
     if s < 90 {
         format!("{s} segundos")
     } else {
-        format!("{} minutos", (s + 59) / 60)
+        format!("{} minutos", s.div_ceil(60))
     }
 }
 

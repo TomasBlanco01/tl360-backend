@@ -62,6 +62,7 @@ struct UsuarioConHash {
     contrasena: String,
     rol: String,
     email_verificado: bool,
+    telefono: Option<String>,
 }
 
 pub async fn register(
@@ -216,7 +217,7 @@ pub async fn login(
         }
     }
     let user = sqlx::query_as::<_, UsuarioConHash>(
-        r#"SELECT id, nombre, email, contrasena_hash, rol, email_verificado FROM usuario WHERE lower(email) = lower($1)"#,
+        r#"SELECT id, nombre, email, contrasena_hash, rol, email_verificado, telefono FROM usuario WHERE lower(email) = lower($1)"#,
     )
     .bind(body.email.trim())
     .fetch_optional(&state.db)
@@ -262,7 +263,7 @@ pub async fn login(
     Ok(Json(json!({
         "message": "Login exitoso",
         "token": token,
-        "user": { "id": user.id, "nombre": user.nombre, "email": user.email, "rol": user.rol, "email_verificado": user.email_verificado }
+        "user": { "id": user.id, "nombre": user.nombre, "email": user.email, "rol": user.rol, "email_verificado": user.email_verificado, "telefono": user.telefono }
     })))
 }
 

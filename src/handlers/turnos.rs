@@ -8,17 +8,147 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::FromRow;
 
-use crate::agenda::{ahora_local, nombre_dia, puede_cancelar, texto_anticipacion, validar_slot};
+use crate::agenda::{
+    ahora_local, minutos, nombre_dia, puede_cancelar, texto_anticipacion, validar_slot,
+    PASO_POR_DEFECTO_MIN,
+};
 use crate::auth_extractor::CurrentUser;
 use crate::errors::{AppError, AppJson, AppResult};
 use crate::state::AppState;
-use crate::validation::{email_valido, nombre_valido, texto_hasta_opt};
+use crate::validation::{email_valido, nombre_valido, telefono_valido, texto_hasta_opt};
 
 #[derive(Deserialize)]
 pub struct ReservarRequest {
     empresa_id: i32,
     fecha: NaiveDate,
     hora: String,
+    servicio_id: Option<i32>,
+    /// Sin profesional elegido, se asigna el primero libre.
+    profesional_id: Option<i32>,
+}
+
+/// Quién toma el turno: una cuenta (online) o alguien sin cuenta que agenda el comercio (mostrador).
+struct Cliente<'a> {
+    usuario_id: Option<i32>,
+    nombre: Option<&'a str>,
+    email: Option<&'a str>,
+    telefono: Option<&'a str>,
+    nota: Option<&'a str>,
+}
+
+/// RF-03 v2: valida el horario contra la agenda del comercio y lo guarda. La fila del comercio
+/// queda bloqueada hasta el commit, así dos reservas simultáneas se atienden de a una y la segunda
+/// ve el turno de la primera al buscar solapamientos: "únicamente la primera en confirmarse será
+/// aceptada". Cada turno dura lo que su servicio (o un paso de la grilla) y ocupa la agenda de su
+/// profesional; los turnos sin profesional ocupan la de todos.
+#[allow(clippy::too_many_arguments)]
+async fn agendar(
+    state: &AppState,
+    empresa_id: i32,
+    fecha: NaiveDate,
+    hora: NaiveTime,
+    servicio_id: Option<i32>,
+    profesional_id: Option<i32>,
+    solo_si_toma_turnos_online: bool,
+    cliente: Cliente<'_>,
+) -> AppResult<i32> {
+    let mut tx = state.db.begin().await?;
+    let (habilitado, paso) = sqlx::query_as::<_, (bool, Option<i32>)>(
+        "SELECT turnos_habilitados, duracion_turno_min::int4 FROM empresa WHERE id = $1 FOR UPDATE",
+    )
+    .bind(empresa_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(AppError::NotFound("Empresa no encontrada".into()))?;
+    if solo_si_toma_turnos_online && !habilitado {
+        return Err(AppError::BadRequest(
+            "Este comercio no toma turnos online".into(),
+        ));
+    }
+    let duracion = match servicio_id {
+        Some(id) => Some(
+            sqlx::query_scalar::<_, i32>(
+                "SELECT duracion_min::int4 FROM servicio WHERE id = $1 AND empresa_id = $2 AND activo",
+            )
+            .bind(id)
+            .bind(empresa_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| AppError::BadRequest("Ese servicio no existe en este comercio".into()))?,
+        ),
+        None => None,
+    };
+
+    let franjas = sqlx::query_as::<_, (NaiveTime, NaiveTime)>(
+        "SELECT hora_inicio, hora_fin FROM horario_empresa WHERE empresa_id = $1 AND dia_semana = $2",
+    )
+    .bind(empresa_id)
+    .bind(nombre_dia(fecha))
+    .fetch_all(&mut *tx)
+    .await?;
+    validar_slot(fecha, hora, paso, duracion, &franjas, ahora_local())
+        .map_err(AppError::BadRequest)?;
+
+    let profesionales = sqlx::query_scalar::<_, i32>(
+        "SELECT id FROM profesional WHERE empresa_id = $1 AND activo ORDER BY id",
+    )
+    .bind(empresa_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let candidatos: Vec<Option<i32>> = match profesional_id {
+        Some(p) if profesionales.contains(&p) => vec![Some(p)],
+        Some(_) => {
+            return Err(AppError::BadRequest(
+                "Ese profesional no atiende en este comercio".into(),
+            ))
+        }
+        None if profesionales.is_empty() => vec![None],
+        None => profesionales.into_iter().map(Some).collect(),
+    };
+
+    let paso = paso.filter(|p| *p > 0).unwrap_or(PASO_POR_DEFECTO_MIN);
+    let inicio = minutos(hora);
+    let fin = inicio + duracion.unwrap_or(paso);
+    let mut elegido = None;
+    for candidato in candidatos {
+        let ocupado = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM turno                WHERE empresa_id = $1 AND fecha = $2 AND estado_turno_id <> 2                  AND ($3::int4 IS NULL OR profesional_id IS NULL OR profesional_id = $3)                  AND (EXTRACT(HOUR FROM hora) * 60 + EXTRACT(MINUTE FROM hora))::int4 < $5                  AND $4 < (EXTRACT(HOUR FROM hora) * 60 + EXTRACT(MINUTE FROM hora))::int4                           + COALESCE(duracion_min::int4, $6))",
+        )
+        .bind(empresa_id)
+        .bind(fecha)
+        .bind(candidato)
+        .bind(inicio)
+        .bind(fin)
+        .bind(paso)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !ocupado {
+            elegido = Some(candidato);
+            break;
+        }
+    }
+    let Some(profesional) = elegido else {
+        return Err(AppError::Conflict("Turno ya ocupado".into()));
+    };
+
+    let id = sqlx::query_scalar::<_, i32>(
+        "INSERT INTO turno (empresa_id, usuario_id, fecha, hora, origen, estado_turno_id,                             cliente_nombre, cliente_email, cliente_telefono, nota,                             servicio_id, profesional_id, duracion_min)          VALUES ($1, $2, $3, $4, CASE WHEN $2::int4 IS NULL THEN 'mostrador' ELSE 'online' END, 1,                  $5, $6, $7, $8, $9, $10, $11::int2)          RETURNING id",
+    )
+    .bind(empresa_id)
+    .bind(cliente.usuario_id)
+    .bind(fecha)
+    .bind(hora)
+    .bind(cliente.nombre)
+    .bind(cliente.email)
+    .bind(cliente.telefono)
+    .bind(cliente.nota)
+    .bind(servicio_id)
+    .bind(profesional)
+    .bind(duracion)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
 }
 
 /// RF-01: reservar y cancelar turnos como cliente exige cuenta verificada. Las cuentas creadas por
@@ -47,11 +177,7 @@ fn parse_hora(s: &str) -> AppResult<NaiveTime> {
         .map_err(|_| AppError::BadRequest("Hora inválida, se espera HH:MM".into()))
 }
 
-/// RF-03 v2: "ante dos solicitudes simultáneas para el mismo horario, únicamente la primera en
-/// confirmarse será aceptada; la segunda recibirá un aviso de que el horario ya no está disponible".
-/// Lo garantiza el índice único parcial `turno_slot_activo_uq` (turnos no cancelados) junto con
-/// `ON CONFLICT DO NOTHING`; no depende de un chequeo previo, que dos requests podrían pisarse.
-/// Antes de insertar se valida contra los horarios del comercio (día, franja, grilla, no pasado).
+/// RF-03: reserva online del cliente (ver `agendar`).
 pub async fn reservar_turno(
     user: CurrentUser,
     State(state): State<AppState>,
@@ -64,46 +190,23 @@ pub async fn reservar_turno(
     }
     exigir_email_verificado(&state, user.id).await?;
     let hora = parse_hora(&body.hora)?;
-
-    let (habilitado, duracion) = sqlx::query_as::<_, (bool, Option<i32>)>(
-        "SELECT turnos_habilitados, duracion_turno_min::int4 FROM empresa WHERE id = $1",
+    let id = agendar(
+        &state,
+        body.empresa_id,
+        body.fecha,
+        hora,
+        body.servicio_id,
+        body.profesional_id,
+        true,
+        Cliente {
+            usuario_id: Some(user.id),
+            nombre: None,
+            email: None,
+            telefono: None,
+            nota: None,
+        },
     )
-    .bind(body.empresa_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or(AppError::NotFound("Empresa no encontrada".into()))?;
-    if !habilitado {
-        return Err(AppError::BadRequest(
-            "Este comercio no toma turnos online".into(),
-        ));
-    }
-
-    let franjas = sqlx::query_as::<_, (NaiveTime, NaiveTime)>(
-        "SELECT hora_inicio, hora_fin FROM horario_empresa WHERE empresa_id = $1 AND dia_semana = $2",
-    )
-    .bind(body.empresa_id)
-    .bind(nombre_dia(body.fecha))
-    .fetch_all(&state.db)
     .await?;
-    validar_slot(body.fecha, hora, duracion, &franjas, ahora_local())
-        .map_err(AppError::BadRequest)?;
-
-    let insertado = sqlx::query_scalar::<_, i32>(
-        "INSERT INTO turno (empresa_id, usuario_id, fecha, hora, origen, estado_turno_id) \
-         VALUES ($1, $2, $3, $4, 'online', 1) \
-         ON CONFLICT (empresa_id, fecha, hora) WHERE estado_turno_id <> 2 DO NOTHING \
-         RETURNING id",
-    )
-    .bind(body.empresa_id)
-    .bind(user.id)
-    .bind(body.fecha)
-    .bind(hora)
-    .fetch_optional(&state.db)
-    .await?;
-
-    let Some(id) = insertado else {
-        return Err(AppError::Conflict("Turno ya ocupado".into()));
-    };
     enviar_confirmacion(&state, &user, body.empresa_id, body.fecha, hora).await;
     // El id sirve al front para el evento de calendario (UID estable del .ics).
     Ok(Json(json!({ "message": "Turno reservado correctamente", "id": id })))
@@ -115,15 +218,19 @@ pub struct CargarTurnoRequest {
     hora: String,
     cliente_nombre: String,
     cliente_email: Option<String>,
+    /// Para recordarle el turno por WhatsApp.
+    cliente_telefono: Option<String>,
     /// Nota libre del comercio (hasta 300 caracteres).
     nota: Option<String>,
+    servicio_id: Option<i32>,
+    profesional_id: Option<i32>,
 }
 
 /// RF-04: turno de mostrador. El comercio lo agenda para alguien sin cuenta (por teléfono o en el
 /// local) y deja su nombre y, si los tiene, su correo y una nota; queda con origen 'mostrador'. Usa
-/// la misma grilla y el mismo índice único que la reserva online, así que no puede pisar un horario
-/// ya tomado. No exige reservas online habilitadas: el comercio puede agendar aunque no ofrezca
-/// turnos por la web.
+/// la misma agenda que la reserva online (`agendar`), así que no puede pisar un horario ya tomado.
+/// No exige reservas online habilitadas: el comercio puede agendar aunque no ofrezca turnos por la
+/// web.
 pub async fn cargar_turno(
     user: CurrentUser,
     State(state): State<AppState>,
@@ -141,43 +248,43 @@ pub async fn cargar_turno(
     if let Some(e) = email {
         email_valido(e)?;
     }
+    let telefono = body
+        .cliente_telefono
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    if let Some(t) = telefono {
+        telefono_valido(t)?;
+    }
     texto_hasta_opt("La nota", &body.nota, 300)?;
     let nota = body.nota.as_deref().map(str::trim).filter(|n| !n.is_empty());
     let hora = parse_hora(&body.hora)?;
 
-    let (duracion, comercio, direccion) = sqlx::query_as::<_, (Option<i32>, String, String)>(
-        "SELECT duracion_turno_min::int4, nombre, direccion FROM empresa WHERE id = $1",
+    let id = agendar(
+        &state,
+        empresa_id,
+        body.fecha,
+        hora,
+        body.servicio_id,
+        body.profesional_id,
+        false,
+        Cliente {
+            usuario_id: None,
+            nombre: Some(nombre),
+            email,
+            telefono,
+            nota,
+        },
     )
-    .bind(empresa_id)
-    .fetch_one(&state.db)
     .await?;
-    let franjas = sqlx::query_as::<_, (NaiveTime, NaiveTime)>(
-        "SELECT hora_inicio, hora_fin FROM horario_empresa WHERE empresa_id = $1 AND dia_semana = $2",
-    )
-    .bind(empresa_id)
-    .bind(nombre_dia(body.fecha))
-    .fetch_all(&state.db)
-    .await?;
-    validar_slot(body.fecha, hora, duracion, &franjas, ahora_local())
-        .map_err(AppError::BadRequest)?;
-
-    let id = sqlx::query_scalar::<_, i32>(
-        "INSERT INTO turno (empresa_id, fecha, hora, origen, estado_turno_id, cliente_nombre, cliente_email, nota) \
-         VALUES ($1, $2, $3, 'mostrador', 1, $4, $5, $6) \
-         ON CONFLICT (empresa_id, fecha, hora) WHERE estado_turno_id <> 2 DO NOTHING \
-         RETURNING id",
-    )
-    .bind(empresa_id)
-    .bind(body.fecha)
-    .bind(hora)
-    .bind(nombre)
-    .bind(email)
-    .bind(nota)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| AppError::Conflict("Turno ya ocupado".into()))?;
 
     if let Some(email) = email {
+        let (comercio, direccion) = sqlx::query_as::<_, (String, String)>(
+            "SELECT nombre, direccion FROM empresa WHERE id = $1",
+        )
+        .bind(empresa_id)
+        .fetch_one(&state.db)
+        .await?;
         let cuerpo = crate::mailer::cuerpo_turno_confirmado(
             nombre,
             &comercio,
@@ -263,6 +370,8 @@ pub struct MiTurno {
     /// Para el evento de calendario (.ics / Google Calendar) del turno.
     empresa_direccion: String,
     duracion_min: Option<i32>,
+    servicio: Option<String>,
+    profesional: Option<String>,
     calificado: bool,
 }
 
@@ -282,10 +391,14 @@ pub async fn get_mis_turnos(
         r#"
         SELECT t.id, t.fecha, t.hora, et.nombre AS estado, t.empresa_id, e.nombre AS empresa_nombre,
                e.slug AS empresa_slug, e.direccion AS empresa_direccion,
-               e.duracion_turno_min::int4 AS duracion_min, (k.id IS NOT NULL) AS calificado
+               COALESCE(t.duracion_min, e.duracion_turno_min)::int4 AS duracion_min,
+               s.nombre::text AS servicio, p.nombre::text AS profesional,
+               (k.id IS NOT NULL) AS calificado
         FROM turno t
         JOIN estado_turno et ON et.id = t.estado_turno_id
         JOIN empresa e ON e.id = t.empresa_id
+        LEFT JOIN servicio s ON s.id = t.servicio_id
+        LEFT JOIN profesional p ON p.id = t.profesional_id
         LEFT JOIN calificacion k ON k.turno_id = t.id
         WHERE t.usuario_id = $1 AND ($2 OR et.nombre <> 'cancelado')
         ORDER BY t.fecha ASC, t.hora ASC
@@ -304,28 +417,37 @@ pub struct OcupadosQuery {
     fecha: NaiveDate,
 }
 
+/// Lo que ocupa cada turno tomado del día, para que el front arme los horarios libres según el
+/// servicio y el profesional elegidos (la misma cuenta que hace `agendar`).
 #[derive(Serialize)]
 pub struct HoraOcupada {
     hora: String,
+    duracion_min: i32,
+    profesional_id: Option<i32>,
 }
 
 pub async fn get_turnos_ocupados(
     State(state): State<AppState>,
     Query(q): Query<OcupadosQuery>,
 ) -> AppResult<Json<Vec<HoraOcupada>>> {
-    let horas = sqlx::query_scalar::<_, NaiveTime>(
-        "SELECT hora FROM turno WHERE empresa_id = $1 AND fecha = $2 AND estado_turno_id <> 2 ORDER BY hora",
+    let filas = sqlx::query_as::<_, (NaiveTime, i32, Option<i32>)>(
+        "SELECT t.hora, COALESCE(t.duracion_min, NULLIF(e.duracion_turno_min, 0), $3)::int4, t.profesional_id \
+         FROM turno t JOIN empresa e ON e.id = t.empresa_id \
+         WHERE t.empresa_id = $1 AND t.fecha = $2 AND t.estado_turno_id <> 2 ORDER BY t.hora",
     )
     .bind(q.empresa_id)
     .bind(q.fecha)
+    .bind(PASO_POR_DEFECTO_MIN)
     .fetch_all(&state.db)
     .await?;
 
     Ok(Json(
-        horas
+        filas
             .into_iter()
-            .map(|h| HoraOcupada {
+            .map(|(h, duracion_min, profesional_id)| HoraOcupada {
                 hora: h.format("%H:%M").to_string(),
+                duracion_min,
+                profesional_id,
             })
             .collect(),
     ))

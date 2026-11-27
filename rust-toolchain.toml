@@ -1,4 +1,4 @@
-# Fija la versión de Rust: sqlx 0.7 no compila con Rust 1.100+ (cambio de inferencia del tipo `!`).
-# Render y cualquier máquina nueva usan esta misma versión que la de desarrollo.
+# Fija la versión de Rust para que Render compile igual que en desarrollo. Con sqlx 0.8 ya no hay
+# impedimento para subirla (sqlx 0.7 no compilaba con Rust 1.100+).
 [toolchain]
 channel = "1.99.1"

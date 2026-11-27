@@ -1192,6 +1192,29 @@ async fn buscar_comida_no_trae_barberias_ni_comercios_por_coincidencias_parciale
         ["Barber Shop", "Peluquería Central"],
         "'de' no se busca en todos los comercios"
     );
+    let artesanias = crear_rubro(&pool, "Artesanías").await;
+    crear_empresa(
+        &pool,
+        "Porque Te Quiero Tanto",
+        artesanias,
+        None,
+        false,
+        None,
+    )
+    .await;
+    let (_, v) = call(
+        &e.app,
+        "GET",
+        "/api/empresas?q=quiero%20cortarme%20el%20pelo",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        nombres(&v),
+        ["Barber Shop", "Peluquería Central"],
+        "las palabras de intención ('quiero') no se buscan en los nombres"
+    );
 }
 
 /// Devolución 6/11 (segunda pasada): lo escrito se busca como comienzo de palabra y los sinónimos
@@ -2147,7 +2170,10 @@ async fn reservar_un_turno_lo_deja_ocupado_y_en_mis_turnos(pool: PgPool) {
         None,
     )
     .await;
-    assert_eq!(ocupados, json!([{ "hora": "10:30" }]));
+    assert_eq!(
+        ocupados,
+        json!([{ "hora": "10:30", "duracion_min": 30, "profesional_id": null }])
+    );
     let (_, mios) = call(
         &e.app,
         "GET",
@@ -4366,6 +4392,54 @@ async fn los_recordatorios_toman_solo_turnos_futuros_con_push_y_no_se_repiten(po
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn el_resumen_semanal_cuenta_los_turnos_de_la_semana_y_no_se_repite(pool: PgPool) {
+    let e = escenario(pool.clone()).await;
+    sqlx::query(
+        "INSERT INTO push_suscripcion (usuario_id, endpoint, p256dh, auth) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(e.dueno.id)
+    .bind("https://updates.push.services.mozilla.com/wpush/v2/dueno")
+    .bind(PUSH_P256DH)
+    .bind(PUSH_AUTH)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let lunes = NaiveDate::from_ymd_opt(2030, 1, 7).unwrap();
+    // Dos turnos en la semana (uno cancelado, que no cuenta) y uno la semana siguiente.
+    for (dias, estado) in [(1, 1), (2, 2), (7, 1)] {
+        sqlx::query(
+            "INSERT INTO turno (empresa_id, usuario_id, fecha, hora, estado_turno_id) \
+             VALUES ($1, $2, $3, '10:00', $4)",
+        )
+        .bind(e.empresa)
+        .bind(e.cliente.id)
+        .bind(lunes + Duration::days(dias))
+        .bind(estado)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let resumenes = recordatorios::resumenes_pendientes(&pool, lunes)
+        .await
+        .unwrap();
+    assert_eq!(resumenes.len(), 1, "solo el comercio cuyo dueño tiene push");
+    assert_eq!(resumenes[0].usuario_id, e.dueno.id);
+    assert_eq!(resumenes[0].turnos, 1);
+    assert!(
+        recordatorios::resumenes_pendientes(&pool, lunes)
+            .await
+            .unwrap()
+            .is_empty(),
+        "la misma semana no se avisa dos veces"
+    );
+    let siguiente = recordatorios::resumenes_pendientes(&pool, lunes + Duration::days(7))
+        .await
+        .unwrap();
+    assert_eq!(siguiente[0].turnos, 1, "la semana siguiente sí se avisa");
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn el_cliente_configura_la_anticipacion_del_recordatorio(pool: PgPool) {
     let e = escenario(pool.clone()).await;
     let uri = "/api/usuarios/yo/recordatorio";
@@ -5016,4 +5090,349 @@ async fn los_datos_de_la_verificacion_comercial_solo_los_ven_el_dueno_y_el_super
     let (st, v) = call(&e.app, "GET", "/api/empresas?verificado_estado=rechazado", Some(&e.superadmin.token), None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(v[0]["cuit"], "20123456786");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn eliminar_la_cuenta_libera_turnos_futuros_y_anonimiza_los_pasados(pool: PgPool) {
+    let e = escenario(pool.clone()).await;
+    let turno = |dias: i64| {
+        let pool = pool.clone();
+        let (empresa, cliente) = (e.empresa, e.cliente.id);
+        async move {
+            sqlx::query_scalar::<_, i32>(
+                "INSERT INTO turno (empresa_id, usuario_id, fecha, hora, estado_turno_id) \
+                 VALUES ($1, $2, $3, '10:00', 1) RETURNING id",
+            )
+            .bind(empresa)
+            .bind(cliente)
+            .bind(ahora_local().date() + Duration::days(dias))
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let pasado = turno(-3).await;
+    let futuro = turno(3).await;
+    let url = "/api/usuarios/yo/eliminar";
+
+    let (st, _) = call(
+        &e.app,
+        "POST",
+        url,
+        Some(&e.cliente.token),
+        Some(json!({ "password": "otra" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "sin la contraseña correcta no se borra"
+    );
+    let (st, _) = call(
+        &e.app,
+        "POST",
+        url,
+        Some(&e.superadmin.token),
+        Some(json!({ "password": "clave123" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "el superadmin no se borra a sí mismo"
+    );
+
+    let (st, _) = call(
+        &e.app,
+        "POST",
+        url,
+        Some(&e.cliente.token),
+        Some(json!({ "password": "clave123" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let existe: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM usuario WHERE id = $1)")
+        .bind(e.cliente.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!existe);
+    let estado = |id: i32| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (i32, Option<i32>, Option<String>)>(
+                "SELECT estado_turno_id::int4, usuario_id, cliente_nombre FROM turno WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(
+        estado(futuro).await,
+        (2, None, Some("Cuenta eliminada".into())),
+        "el futuro se cancela"
+    );
+    assert_eq!(
+        estado(pasado).await,
+        (1, None, Some("Cuenta eliminada".into())),
+        "el pasado queda sin datos"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn un_comerciante_reclama_una_ficha_sin_dueno_y_el_superadmin_la_asigna(pool: PgPool) {
+    let e = escenario(pool).await;
+    let otro = crear_usuario(&e.pool, "otro@test.com", "admin").await;
+    let huerfana = crear_empresa(&e.pool, "Kiosco Importado", e.rubro, None, false, None).await;
+    let reclamo = json!({ "descripcion": "Soy el dueño, llamen al local", "reclamo": true });
+    let uri = format!("/api/empresas/{huerfana}/reportes");
+
+    let (st, _) = call(&e.app, "POST", &uri, Some(&e.cliente.token), Some(reclamo.clone())).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "un cliente no reclama fichas");
+    let uri_con_dueno = format!("/api/empresas/{}/reportes", e.empresa);
+    let (st, _) = call(&e.app, "POST", &uri_con_dueno, Some(&otro.token), Some(reclamo.clone())).await;
+    assert_eq!(st, StatusCode::CONFLICT, "la ficha ya tiene dueño");
+    let (st, _) = call(&e.app, "POST", &uri, Some(&otro.token), Some(reclamo.clone())).await;
+    assert_eq!(st, StatusCode::OK);
+    // un reporte común sobre la misma ficha no se puede aprobar como reclamo
+    let (st, _) = call(&e.app, "POST", &uri, Some(&e.cliente.token), Some(json!({ "descripcion": "Está cerrado" }))).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (_, lista) = call(&e.app, "GET", "/api/reportes", Some(&e.superadmin.token), None).await;
+    let buscar = |es_reclamo: bool| {
+        lista.as_array().unwrap().iter()
+            .find(|r| r["es_reclamo"] == es_reclamo)
+            .unwrap()["id"].as_i64().unwrap()
+    };
+    let (id_reclamo, id_comun) = (buscar(true), buscar(false));
+    let aprobar = |id: i64| format!("/api/reportes/{id}/aprobar-reclamo");
+
+    let (st, _) = call(&e.app, "PUT", &aprobar(id_reclamo), Some(&otro.token), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = call(&e.app, "PUT", &aprobar(id_comun), Some(&e.superadmin.token), None).await;
+    assert_eq!(st, StatusCode::CONFLICT, "un reporte común no asigna dueño");
+    let (st, v) = call(&e.app, "PUT", &aprobar(id_reclamo), Some(&e.superadmin.token), None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    let (dueno, resuelto): (Option<i32>, bool) = sqlx::query_as(
+        "SELECT e.usuario_id, r.resuelto FROM empresa e JOIN reporte r ON r.empresa_id = e.id WHERE r.id = $1",
+    )
+    .bind(id_reclamo as i32)
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(dueno, Some(otro.id));
+    assert!(resuelto);
+    let (st, _) = call(&e.app, "PUT", &aprobar(id_reclamo), Some(&e.superadmin.token), None).await;
+    assert_eq!(st, StatusCode::CONFLICT, "no se aprueba dos veces");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn el_comercio_ve_el_telefono_del_cliente_para_recordarle_por_whatsapp(pool: PgPool) {
+    let e = escenario(pool).await;
+    let yo = |t: &str| json!({ "telefono": t });
+    let (st, _) = call(&e.app, "PUT", "/api/usuarios/yo", Some(&e.cliente.token), Some(yo("hola"))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "teléfono inválido");
+    let (st, v) = call(&e.app, "PUT", "/api/usuarios/yo", Some(&e.cliente.token), Some(yo(" 2392 41-1234 "))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["telefono"], "2392 41-1234");
+
+    let f = fecha(Weekday::Tue, 3);
+    call(&e.app, "POST", "/api/turnos/reservar", Some(&e.cliente.token), Some(reserva(e.empresa, f, "09:30"))).await;
+    let uri = format!("/api/empresas/{}/turnos", e.empresa);
+    let mostrador = |tel: &str, hora: &str| json!({ "fecha": f.to_string(), "hora": hora, "cliente_nombre": "Ana", "cliente_telefono": tel });
+    let (st, _) = call(&e.app, "POST", &uri, Some(&e.dueno.token), Some(mostrador("12", "09:00"))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = call(&e.app, "POST", &uri, Some(&e.dueno.token), Some(mostrador("2392 555000", "09:00"))).await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (_, lista) = call(&e.app, "GET", &uri, Some(&e.dueno.token), None).await;
+    assert_eq!(lista[0]["cliente_telefono"], "2392 555000", "el que dejó en el mostrador");
+    assert_eq!(lista[1]["cliente_telefono"], "2392 41-1234", "el de la cuenta");
+
+    // Vacío lo borra.
+    let (_, v) = call(&e.app, "PUT", "/api/usuarios/yo", Some(&e.cliente.token), Some(yo(""))).await;
+    assert_eq!(v["telefono"], Value::Null);
+}
+
+// ------------------------------------------------------------------ servicios y profesionales
+
+fn oferta(servicios: Value, profesionales: Value) -> Value {
+    json!({ "servicios": servicios, "profesionales": profesionales })
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn el_dueno_edita_servicios_y_profesionales_y_los_que_quita_se_dan_de_baja(pool: PgPool) {
+    let e = escenario(pool.clone()).await;
+    let url = format!("/api/empresas/{}/servicios", e.empresa);
+    let cuerpo = oferta(
+        json!([
+            { "nombre": "Corte", "duracion_min": 30, "precio": 8000 },
+            { "nombre": "Color", "duracion_min": 90 }
+        ]),
+        json!([{ "nombre": "Ana" }, { "nombre": "Beto" }]),
+    );
+
+    let (s, _) = call(&e.app, "PUT", &url, Some(&e.cliente.token), Some(cuerpo.clone())).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "un cliente no edita la oferta ajena");
+    let malo = oferta(json!([{ "nombre": "Relámpago", "duracion_min": 2 }]), json!([]));
+    let (s, _) = call(&e.app, "PUT", &url, Some(&e.dueno.token), Some(malo)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "duración fuera de rango");
+    let malo = oferta(json!([]), json!([{ "nombre": "  " }]));
+    let (s, _) = call(&e.app, "PUT", &url, Some(&e.dueno.token), Some(malo)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "profesional sin nombre");
+
+    let (s, v) = call(&e.app, "PUT", &url, Some(&e.dueno.token), Some(cuerpo)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["servicios"][0]["nombre"], "Color", "ordenados por nombre");
+    assert_eq!(v["servicios"][1]["precio"], 8000);
+    let corte = v["servicios"][1]["id"].as_i64().unwrap();
+    let color = v["servicios"][0]["id"].as_i64().unwrap();
+
+    // Se renombra el corte (mismo id) y se quitan el color y Beto.
+    let ana = v["profesionales"][0]["id"].clone();
+    let cuerpo = oferta(
+        json!([{ "id": corte, "nombre": "Corte y peinado", "duracion_min": 45 }]),
+        json!([{ "id": ana, "nombre": "Ana" }]),
+    );
+    let (s, _) = call(&e.app, "PUT", &url, Some(&e.dueno.token), Some(cuerpo)).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = call(&e.app, "GET", &url, None, None).await;
+    assert_eq!(s, StatusCode::OK, "la oferta es pública");
+    assert_eq!(
+        v["servicios"],
+        json!([{ "id": corte, "nombre": "Corte y peinado", "duracion_min": 45, "precio": null }])
+    );
+    assert_eq!(v["profesionales"].as_array().unwrap().len(), 1);
+    let activo: bool = sqlx::query_scalar("SELECT activo FROM servicio WHERE id = $1")
+        .bind(color as i32)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!activo, "el servicio quitado queda dado de baja, no borrado");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn cada_servicio_ocupa_su_duracion_en_la_agenda_de_su_profesional(pool: PgPool) {
+    let e = escenario(pool.clone()).await;
+    let f = fecha(Weekday::Tue, 3);
+    let (_, v) = call(
+        &e.app,
+        "PUT",
+        &format!("/api/empresas/{}/servicios", e.empresa),
+        Some(&e.dueno.token),
+        Some(oferta(
+            json!([
+                { "nombre": "Color", "duracion_min": 90 },
+                { "nombre": "Corte", "duracion_min": 30 }
+            ]),
+            json!([{ "nombre": "Ana" }, { "nombre": "Beto" }]),
+        )),
+    )
+    .await;
+    let (color, corte) = (v["servicios"][0]["id"].clone(), v["servicios"][1]["id"].clone());
+    let (ana, beto) = (v["profesionales"][0]["id"].clone(), v["profesionales"][1]["id"].clone());
+    let r = |hora: &str, servicio: &Value, profesional: Value| {
+        let mut cuerpo = reserva(e.empresa, f, hora);
+        cuerpo["servicio_id"] = servicio.clone();
+        cuerpo["profesional_id"] = profesional;
+        let (app, t) = (e.app.clone(), e.cliente.token.clone());
+        async move {
+            let (s, v) = call(&app, "POST", "/api/turnos/reservar", Some(&t), Some(cuerpo)).await;
+            (s, v["id"].as_i64())
+        }
+    };
+
+    assert_eq!(r("09:00", &color, ana.clone()).await.0, StatusCode::OK, "Ana: color de 09:00 a 10:30");
+    assert_eq!(r("10:00", &corte, ana.clone()).await.0, StatusCode::CONFLICT, "se pisa con el color");
+    assert_eq!(r("10:00", &corte, beto.clone()).await.0, StatusCode::OK, "Beto tiene su propia agenda");
+    assert_eq!(r("10:30", &corte, ana.clone()).await.0, StatusCode::OK, "empieza justo cuando termina el color");
+    assert_eq!(r("10:00", &corte, Value::Null).await.0, StatusCode::CONFLICT, "a esa hora no hay nadie libre");
+    let (s, id) = r("11:00", &corte, Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "sin preferencia se asigna al primero libre");
+    let asignada: Option<i32> = sqlx::query_scalar("SELECT profesional_id FROM turno WHERE id = $1")
+        .bind(id.unwrap() as i32)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(asignada.map(i64::from), ana.as_i64());
+    assert_eq!(r("11:00", &color, beto.clone()).await.0, StatusCode::BAD_REQUEST, "terminaría después del cierre");
+    assert_eq!(r("16:00", &json!(999_999), beto.clone()).await.0, StatusCode::BAD_REQUEST, "servicio ajeno");
+    assert_eq!(r("16:00", &corte, json!(999_999)).await.0, StatusCode::BAD_REQUEST, "profesional ajeno");
+
+    let (_, ocupados) = call(
+        &e.app,
+        "GET",
+        &format!("/api/turnos/ocupados?empresa_id={}&fecha={f}", e.empresa),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(ocupados[0], json!({ "hora": "09:00", "duracion_min": 90, "profesional_id": ana }));
+
+    let (_, mis) = call(&e.app, "GET", "/api/turnos/mis-turnos", Some(&e.cliente.token), None).await;
+    assert_eq!(mis[0]["servicio"], "Color");
+    assert_eq!(mis[0]["profesional"], "Ana");
+    assert_eq!(mis[0]["duracion_min"], 90);
+
+    // El mostrador usa la misma agenda.
+    let mostrador = |hora: &str, profesional: Value| {
+        json!({ "fecha": f.to_string(), "hora": hora, "cliente_nombre": "Rosa",
+                "servicio_id": corte, "profesional_id": profesional })
+    };
+    let url = format!("/api/empresas/{}/turnos", e.empresa);
+    let (s, _) = call(&e.app, "POST", &url, Some(&e.dueno.token), Some(mostrador("09:30", beto.clone()))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, _) = call(&e.app, "POST", &url, Some(&e.dueno.token), Some(mostrador("09:30", ana))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (_, agenda) = call(&e.app, "GET", &url, Some(&e.dueno.token), None).await;
+    let rosa = agenda.as_array().unwrap().iter().find(|t| t["cliente_nombre"] == "Rosa").unwrap();
+    assert_eq!((rosa["servicio"].as_str(), rosa["profesional"].as_str()), (Some("Corte"), Some("Beto")));
+}
+
+// ------------------------------------------------------------------ imágenes
+
+async fn subir_imagen(app: &Router, token: Option<&str>, bytes: Vec<u8>) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/api/imagenes")
+        .header(header::CONTENT_TYPE, "image/webp");
+    if let Some(t) = token {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    let res = app.clone().oneshot(req.body(Body::from(bytes)).unwrap()).await.unwrap();
+    let status = res.status();
+    let cuerpo = res.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&cuerpo).unwrap_or(Value::Null))
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn una_imagen_subida_se_sirve_con_su_tipo_y_cache_largo(pool: PgPool) {
+    let e = escenario(pool).await;
+    let webp = [b"RIFF\x10\0\0\0WEBPVP8 ".as_slice(), &[7u8; 64]].concat();
+
+    let (s, _) = subir_imagen(&e.app, None, webp.clone()).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = subir_imagen(&e.app, Some(&e.dueno.token), b"<svg onload=alert(1)>".to_vec()).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "solo imágenes reales");
+    let grande = [webp.clone(), vec![0; 300 * 1024]].concat();
+    let (s, _) = subir_imagen(&e.app, Some(&e.dueno.token), grande).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "más de 256 KB");
+
+    let (s, v) = subir_imagen(&e.app, Some(&e.dueno.token), webp.clone()).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let req = Request::builder()
+        .uri(format!("/api/imagenes/{}", v["id"]))
+        .body(Body::empty())
+        .unwrap();
+    let res = e.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CONTENT_TYPE], "image/webp");
+    assert!(res.headers()[header::CACHE_CONTROL].to_str().unwrap().contains("immutable"));
+    assert_eq!(res.into_body().collect().await.unwrap().to_bytes().as_ref(), webp.as_slice());
+
+    let (s, _) = call(&e.app, "GET", "/api/imagenes/999999", None, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }
