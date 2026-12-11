@@ -9,7 +9,7 @@ use crate::auth_extractor::Claims;
 use crate::errors::{AppError, AppJson, AppResult};
 use crate::rate_limit::{espera_legible, ClientIp};
 use crate::state::AppState;
-use crate::validation::{email_valido, nombre_valido, password_valida};
+use crate::validation::{email_valido, nombre_valido, password_valida, telefono_obligatorio};
 
 // Hash bcrypt (costo 12) de una clave cualquiera: se usa para gastar el mismo tiempo cuando el correo no existe.
 /// Ventana y topes de intentos. Los fallos de login se cuentan por (IP, correo) y también por IP sola.
@@ -35,6 +35,9 @@ pub struct RegisterRequest {
     contrasena: String,
     /// RF-01: `comercio` crea una cuenta de administrador de comercio; el resto, cliente.
     rol: Option<String>,
+    /// Obligatorio: el comercio lo usa para avisarle al cliente (recordatorio por WhatsApp).
+    #[serde(default)]
+    telefono: String,
 }
 
 #[derive(Deserialize)]
@@ -51,6 +54,7 @@ struct UsuarioPublico {
     email: String,
     rol: String,
     email_verificado: bool,
+    telefono: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -78,6 +82,7 @@ pub async fn register(
     nombre_valido(&body.nombre)?;
     email_valido(&body.email)?;
     password_valida(&body.contrasena)?;
+    telefono_obligatorio(&body.telefono)?;
     // RF-01: el registro público crea clientes o administradores de comercio. El rol de
     // plataforma (superadmin) nunca se puede autoasignar: solo lo otorga otro superadmin.
     let rol = match body.rol.as_deref().map(str::trim) {
@@ -97,14 +102,15 @@ pub async fn register(
     let hash = bcrypt::hash(&body.contrasena, bcrypt::DEFAULT_COST)?;
 
     let user = sqlx::query_as::<_, UsuarioPublico>(
-        r#"INSERT INTO usuario (nombre, email, contrasena_hash, rol)
-           VALUES ($1, $2, $3, $4)
-           RETURNING id, nombre, email, rol, email_verificado"#,
+        r#"INSERT INTO usuario (nombre, email, contrasena_hash, rol, telefono)
+           VALUES ($1, $2, $3, $4, $5)
+           RETURNING id, nombre, email, rol, email_verificado, telefono"#,
     )
     .bind(body.nombre.trim())
     .bind(body.email.trim())
     .bind(&hash)
     .bind(rol)
+    .bind(body.telefono.trim())
     .fetch_one(&state.db)
     .await?;
 

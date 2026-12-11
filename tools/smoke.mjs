@@ -160,8 +160,8 @@ if (nueva.status === 201) {
 
 // ------------------------------------------------------------------ registro y contraseña
 const email = `prueba${Date.now()}@test.com`;
-check("registro", (await call("POST", "/auth/register", { body: { nombre: "Prueba", email, contraseña: "Clave1234" } })).status === 201);
-check("registro con email repetido (otra capitalización) → 409", (await call("POST", "/auth/register", { body: { nombre: "Prueba", email: email.toUpperCase(), contraseña: "Clave1234" } })).status === 409);
+check("registro", (await call("POST", "/auth/register", { body: { nombre: "Prueba", email, contraseña: "Clave1234", telefono: "2392 411234" } })).status === 201);
+check("registro con email repetido (otra capitalización) → 409", (await call("POST", "/auth/register", { body: { nombre: "Prueba", email: email.toUpperCase(), contraseña: "Clave1234", telefono: "2392 411234" } })).status === 409);
 check("registro con email mal formado → 400", (await call("POST", "/auth/register", { body: { nombre: "Prueba", email: "a..b@test.com", contraseña: "Clave1234" } })).status === 400);
 const olvido = await call("POST", "/auth/forgot-password", { body: { email } });
 check("forgot-password responde igual", olvido.status === 200);

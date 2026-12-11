@@ -10,9 +10,9 @@ Backend real que pide la SRS (sección 5, Restricciones). Reemplaza al puente en
   comercios (búsqueda paginada, teléfonos, redes, fotos, horarios editables, calificaciones, etiquetas RF-18),
   verificación comercial con CUIT (RF-15), turnos online y de mostrador, resumen del comercio,
   favoritos, publicidades y difusiones con aprobación (RF-06), servicios y profesionales de cada comercio
-  e imágenes subidas (comprimidas en el navegador y guardadas en la base).
+  e imágenes subidas (comprimidas en el navegador y guardadas en Cloudinary; la base guarda solo la URL).
 - **Esquema** (`migrations/`, modelo v2 desde la `0015`; la `0016` renombra restricciones e índices y
-  deja `lat`/`lng` en `DECIMAL(9,6)`; la `0020` suma `imagen`, `servicio` y `profesional`): 22 tablas en singular, textos de largo conocido como `VARCHAR(N)`
+  deja `lat`/`lng` en `DECIMAL(9,6)`; la `0020` suma `servicio` y `profesional`; la `0021` borra `imagen` al pasar los archivos a Cloudinary): 21 tablas en singular, textos de largo conocido como `VARCHAR(N)`
   (el mismo máximo que valida la API), claves foráneas en todas las relaciones y las reglas de negocio
   impuestas en la base: turno único por horario (RF-03), un titular por turno según su `origen`
   (`online` o `mostrador`), un solo rubro por comercio (`empresa.rubro_id`), dueño en
@@ -149,6 +149,7 @@ DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5433/tl360?sslmode=disable"
 | `SMTP_FROM` | `TL360 <no-reply@tl360.local>` | remitente (`Nombre <correo>`) |
 | `VAPID_PRIVATE_KEY` | - | clave privada P-256 en base64url (32 bytes); sin ella Web Push queda apagado. Generar con `node tools/vapid.mjs` |
 | `VAPID_SUBJECT` | `mailto:no-reply@tl360.local` | contacto VAPID (`mailto:` o `https://`) |
+| `CLOUDINARY_CLOUD_NAME` / `CLOUDINARY_API_KEY` / `CLOUDINARY_API_SECRET` | - | cuenta de Cloudinary donde se guardan las imágenes subidas (panel de Cloudinary → API Keys); sin ellas `POST /imagenes` responde 503 |
 
 ## Reglas de negocio
 
@@ -231,8 +232,8 @@ DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5433/tl360?sslmode=disable"
   servicio y no puede superponerse con otro del mismo profesional; sin profesional se asigna el primero libre.
   Las reservas del mismo comercio se serializan con `SELECT ... FOR UPDATE`.
 - **Imágenes:** `POST /imagenes` (con sesión, cuerpo crudo `image/webp`, `jpeg` o `png` de hasta 256 KB,
-  60 por hora por usuario) guarda la imagen en `imagen.datos` (`BYTEA`) y devuelve `{ id }`; el tipo se valida
-  por la firma del archivo, no por el encabezado. `GET /imagenes/:id` la sirve con caché de un año. El front
+  60 por hora por usuario) la sube a Cloudinary (carpeta `tl360`) y devuelve `{ url }`; el tipo se valida
+  por la firma del archivo, no por el encabezado. La base guarda solo esa URL. El front
   la achica a 1280 px y la pasa a WebP antes de subirla, y guarda la URL en la foto, publicidad o difusión.
 - **`PUT /empresas/:id`** reemplaza `slogan` y `duracion_turno_min` si no se envían; `telefonos`,
   `redes_sociales`, `fotos`, `turnos_habilitados`, `descripcion`, `etiquetas` y `usuario_id` se conservan si faltan.

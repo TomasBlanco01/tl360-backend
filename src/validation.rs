@@ -62,6 +62,16 @@ pub fn email_valido(e: &str) -> AppResult<()> {
     }
 }
 
+/// El teléfono de la cuenta es obligatorio (registro y Mi cuenta) y tiene que ser válido.
+pub fn telefono_obligatorio(t: &str) -> AppResult<()> {
+    if t.trim().is_empty() {
+        return Err(AppError::BadRequest(
+            "El teléfono es obligatorio: lo usa el comercio para avisarte de tu turno".into(),
+        ));
+    }
+    telefono_valido(t)
+}
+
 /// Teléfono: dígitos con los separadores habituales (espacio, guion, punto, paréntesis y un `+`
 /// inicial), entre 6 y 15 dígitos (máximo de E.164) y hasta 20 caracteres (VARCHAR(20)).
 pub fn telefono_valido(t: &str) -> AppResult<()> {

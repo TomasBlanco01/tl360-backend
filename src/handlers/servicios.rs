@@ -1,5 +1,5 @@
-//! Servicios (cada uno con su duración y precio) y profesionales de un comercio. Se editan juntos,
-//! como los horarios: el dueño manda la lista completa y se reemplaza.
+//! Servicios (cada uno con su duración y precio) y profesionales de un comercio. Como los horarios,
+//! el dueño manda la lista completa y se reemplaza; cada lista se puede guardar por separado.
 use axum::{
     extract::{Path, State},
     Json,
@@ -32,10 +32,17 @@ pub struct Profesional {
     nombre: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 pub struct Oferta {
     servicios: Vec<Servicio>,
     profesionales: Vec<Profesional>,
+}
+
+/// La lista que no viene queda como está (el panel guarda servicios y profesionales por separado).
+#[derive(Deserialize)]
+pub struct CambioOferta {
+    servicios: Option<Vec<Servicio>>,
+    profesionales: Option<Vec<Profesional>>,
 }
 
 async fn oferta_de(db: &PgPool, empresa_id: i32) -> AppResult<Oferta> {
@@ -76,13 +83,15 @@ fn nombre_item(que: &str, nombre: &str) -> AppResult<()> {
     Ok(())
 }
 
-fn validar(o: &Oferta) -> AppResult<()> {
-    if o.servicios.len() > MAX_ITEMS || o.profesionales.len() > MAX_ITEMS {
+fn validar(o: &CambioOferta) -> AppResult<()> {
+    let servicios = o.servicios.as_deref().unwrap_or_default();
+    let profesionales = o.profesionales.as_deref().unwrap_or_default();
+    if servicios.len() > MAX_ITEMS || profesionales.len() > MAX_ITEMS {
         return Err(AppError::BadRequest(format!(
             "Se permiten hasta {MAX_ITEMS} servicios y {MAX_ITEMS} profesionales"
         )));
     }
-    for s in &o.servicios {
+    for s in servicios {
         nombre_item("servicio", &s.nombre)?;
         if !(5..=480).contains(&s.duracion_min) {
             return Err(AppError::BadRequest(format!(
@@ -97,7 +106,7 @@ fn validar(o: &Oferta) -> AppResult<()> {
             )));
         }
     }
-    for p in &o.profesionales {
+    for p in profesionales {
         nombre_item("profesional", &p.nombre)?;
     }
     Ok(())
@@ -109,14 +118,30 @@ pub async fn update_oferta(
     user: CurrentUser,
     State(state): State<AppState>,
     Path(id): Path<i32>,
-    AppJson(body): AppJson<Oferta>,
+    AppJson(body): AppJson<CambioOferta>,
 ) -> AppResult<Json<Oferta>> {
     validar(&body)?;
     verificar_dueno(&state, &user, id).await?;
 
     let mut tx = state.db.begin().await?;
+    if let Some(lista) = &body.servicios {
+        reemplazar_servicios(&mut tx, id, lista).await?;
+    }
+    if let Some(lista) = &body.profesionales {
+        reemplazar_profesionales(&mut tx, id, lista).await?;
+    }
+    tx.commit().await?;
+
+    Ok(Json(oferta_de(&state.db, id).await?))
+}
+
+async fn reemplazar_servicios(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: i32,
+    lista: &[Servicio],
+) -> AppResult<()> {
     let mut servicios = Vec::new();
-    for s in &body.servicios {
+    for s in lista {
         let guardado = sqlx::query_scalar::<_, i32>(
             "UPDATE servicio SET nombre = $3, duracion_min = $4::int2, precio = $5 \
              WHERE id = $2 AND empresa_id = $1 AND activo RETURNING id",
@@ -126,7 +151,7 @@ pub async fn update_oferta(
         .bind(s.nombre.trim())
         .bind(s.duracion_min)
         .bind(s.precio)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         let sid = match guardado {
             Some(sid) => sid,
@@ -139,7 +164,7 @@ pub async fn update_oferta(
                 .bind(s.nombre.trim())
                 .bind(s.duracion_min)
                 .bind(s.precio)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await?
             }
         };
@@ -148,18 +173,25 @@ pub async fn update_oferta(
     sqlx::query("UPDATE servicio SET activo = false WHERE empresa_id = $1 AND activo AND NOT (id = ANY($2))")
         .bind(id)
         .bind(&servicios)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
+    Ok(())
+}
 
+async fn reemplazar_profesionales(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: i32,
+    lista: &[Profesional],
+) -> AppResult<()> {
     let mut profesionales = Vec::new();
-    for p in &body.profesionales {
+    for p in lista {
         let guardado = sqlx::query_scalar::<_, i32>(
             "UPDATE profesional SET nombre = $3 WHERE id = $2 AND empresa_id = $1 AND activo RETURNING id",
         )
         .bind(id)
         .bind(p.id)
         .bind(p.nombre.trim())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         let pid = match guardado {
             Some(pid) => pid,
@@ -169,7 +201,7 @@ pub async fn update_oferta(
                 )
                 .bind(id)
                 .bind(p.nombre.trim())
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await?
             }
         };
@@ -178,9 +210,7 @@ pub async fn update_oferta(
     sqlx::query("UPDATE profesional SET activo = false WHERE empresa_id = $1 AND activo AND NOT (id = ANY($2))")
         .bind(id)
         .bind(&profesionales)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    tx.commit().await?;
-
-    Ok(Json(oferta_de(&state.db, id).await?))
+    Ok(())
 }

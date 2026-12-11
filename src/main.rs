@@ -8,7 +8,8 @@ use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
 use tl360_backend::{
-    mailer::Mailer, push::PushSender, recordatorios, routes, state::AppState,
+    cloudinary::Cloudinary, mailer::Mailer, push::PushSender, recordatorios, routes,
+    state::AppState,
 };
 
 #[tokio::main]
@@ -108,6 +109,7 @@ async fn main() {
     state.trust_proxy = std::env::var("TRUST_PROXY").is_ok_and(|v| v == "true");
     state.mailer = Mailer::desde_entorno();
     state.push = PushSender::desde_entorno();
+    state.cloudinary = Cloudinary::desde_entorno();
     if state.push.configurado() {
         recordatorios::bucle(state.clone());
     }

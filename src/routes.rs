@@ -86,12 +86,7 @@ pub fn build(state: AppState) -> Router {
                         .delete(empresas::delete_empresa),
                 ),
         )
-        .nest(
-            "/imagenes",
-            Router::new()
-                .route("/", post(imagenes::subir))
-                .route("/:id", get(imagenes::ver)),
-        )
+        .route("/imagenes", post(imagenes::subir))
         .nest(
             "/publicidades",
             Router::new()

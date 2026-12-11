@@ -10,7 +10,7 @@ use sqlx::FromRow;
 use crate::auth_extractor::{require_role, CurrentUser};
 use crate::errors::{AppError, AppJson, AppResult};
 use crate::state::AppState;
-use crate::validation::{email_valido, nombre_valido, password_valida, telefono_valido};
+use crate::validation::{email_valido, nombre_valido, password_valida, telefono_obligatorio};
 
 #[derive(FromRow, Serialize)]
 pub struct UsuarioPublico {
@@ -212,12 +212,9 @@ pub async fn actualizar_perfil(
         }
     }
     if let Some(telefono) = &body.telefono {
-        let telefono = telefono.trim();
-        if !telefono.is_empty() {
-            telefono_valido(telefono)?;
-        }
-        sqlx::query("UPDATE usuario SET telefono = NULLIF($1, '') WHERE id = $2")
-            .bind(telefono)
+        telefono_obligatorio(telefono)?;
+        sqlx::query("UPDATE usuario SET telefono = $1 WHERE id = $2")
+            .bind(telefono.trim())
             .bind(user.id)
             .execute(&mut *tx)
             .await?;

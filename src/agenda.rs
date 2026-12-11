@@ -26,8 +26,9 @@ pub fn minutos(t: NaiveTime) -> i32 {
 }
 
 /// Un turno es válido si el comercio atiende ese día, el horario cae dentro de una franja,
-/// entra completo antes del cierre y coincide con la grilla (inicio de franja + múltiplos del paso).
-/// `duracion_min` es la del servicio elegido; sin servicio, el turno dura un paso de la grilla.
+/// entra completo antes del cierre y coincide con la grilla (inicio de franja + múltiplos de la
+/// duración del turno). `duracion_min` es la del servicio elegido: un color de 90 min se ofrece a las
+/// 09:00, 10:30, 12:00. Sin servicio, el turno dura un paso del comercio (`paso_min`).
 pub fn validar_slot(
     fecha: NaiveDate,
     hora: NaiveTime,
@@ -51,7 +52,7 @@ pub fn validar_slot(
     let encaja = hora.second() == 0
         && franjas_del_dia.iter().any(|(ini, fin)| {
             let (i, f) = (minutos(*ini), minutos(*fin));
-            m >= i && m + duracion <= f && (m - i) % paso == 0
+            m >= i && m + duracion <= f && (m - i) % duracion == 0
         });
     if encaja {
         Ok(())
@@ -171,11 +172,19 @@ mod tests {
 
     #[test]
     fn un_servicio_largo_debe_entrar_antes_del_cierre() {
-        // grilla de 30 min, servicio de 90: a las 10:30 termina 12:00 (entra), a las 11:00 no
+        // servicio de 90 en la franja 09-12: 09:00 y 10:30 (termina 12:00); 11:00 no entra
+        assert!(validar_slot(lunes(), t(9, 0), Some(30), Some(90), &franjas(), ahora()).is_ok());
         assert!(validar_slot(lunes(), t(10, 30), Some(30), Some(90), &franjas(), ahora()).is_ok());
         assert!(validar_slot(lunes(), t(11, 0), Some(30), Some(90), &franjas(), ahora()).is_err());
-        // la grilla sigue siendo la del comercio aunque el servicio dure otra cosa
-        assert!(validar_slot(lunes(), t(9, 15), Some(30), Some(45), &franjas(), ahora()).is_err());
+    }
+
+    #[test]
+    fn la_grilla_avanza_segun_la_duracion_del_servicio() {
+        // un color de 90 no se ofrece a las 09:30 aunque el comercio tenga turnos de 30
+        assert!(validar_slot(lunes(), t(9, 30), Some(30), Some(90), &franjas(), ahora()).is_err());
+        // uno de 45: 09:00, 09:45, 10:30
+        assert!(validar_slot(lunes(), t(9, 45), Some(30), Some(45), &franjas(), ahora()).is_ok());
+        assert!(validar_slot(lunes(), t(9, 30), Some(30), Some(45), &franjas(), ahora()).is_err());
     }
 
     #[test]

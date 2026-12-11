@@ -53,7 +53,7 @@ console.log(`Comercio de prueba: ${propia.nombre} (#${propia.id})${conTurnos !==
 
 console.log("== Autorización ==");
 const email = `audit${Date.now()}@test.com`;
-const reg = await call("POST", "/auth/register", { body: { nombre: "Intruso", email, contraseña: "Clave1234", rol: "superadmin" } });
+const reg = await call("POST", "/auth/register", { body: { nombre: "Intruso", email, contraseña: "Clave1234", telefono: "2392 411234", rol: "superadmin" } });
 const tokEsc = (await login(email, "Clave1234")).data?.token;
 const puedeListar = tokEsc ? (await call("GET", "/usuarios", { token: tokEsc })).status === 200 : false;
 check("el registro público NO permite elegir rol (escalada a superadmin)", !(reg.status === 201 && puedeListar), reg.status === 201 && puedeListar ? "un anónimo se registró como superadmin y lista usuarios" : "");
@@ -77,10 +77,10 @@ const a = await login("cliente@demo.com", "mala"), b = await login("noexiste@dem
 check("login no revela si el email existe", a.data?.error === b.data?.error, `"${a.data?.error}" vs "${b.data?.error}"`);
 check("registro rechaza contraseñas cortas", (await call("POST", "/auth/register", { body: { nombre: "A", email: `c${Date.now()}@t.com`, contraseña: "1" } })).status === 400);
 for (const malo of ["no-es-email", "a..b@test.com", "a@test", "a@-test.com", "a,b@test.com"]) {
-  check(`registro rechaza el email inválido "${malo}"`, (await call("POST", "/auth/register", { body: { nombre: "A", email: malo, contraseña: "Clave1234" } })).status === 400);
+  check(`registro rechaza el email inválido "${malo}"`, (await call("POST", "/auth/register", { body: { nombre: "A", email: malo, contraseña: "Clave1234", telefono: "2392 411234" } })).status === 400);
 }
 const bruto = `bruto${Date.now()}@test.com`;
-await call("POST", "/auth/register", { body: { nombre: "Bruto", email: bruto, contraseña: "Clave1234" } });
+await call("POST", "/auth/register", { body: { nombre: "Bruto", email: bruto, contraseña: "Clave1234", telefono: "2392 411234" } });
 const t0 = Date.now();
 await Promise.all(Array.from({ length: 4 }, () => login(bruto, "mala")));
 const durLogins = Date.now() - t0;

@@ -2,6 +2,7 @@
 //! poder probarlo desde `tests/` sin levantar un puerto.
 pub mod agenda;
 pub mod auth_extractor;
+pub mod cloudinary;
 pub mod errors;
 pub mod handlers;
 pub mod mailer;

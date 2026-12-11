@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use sqlx::PgPool;
 
+use crate::cloudinary::Cloudinary;
 use crate::mailer::Mailer;
 use crate::push::PushSender;
 use crate::rate_limit::RateLimiter;
@@ -13,6 +14,7 @@ pub struct AppState {
     pub frontend_url: String,
     pub mailer: Mailer,
     pub push: PushSender,
+    pub cloudinary: Cloudinary,
     pub limiter: Arc<RateLimiter>,
     /// Detrás de un proxy (Render) la IP real viene en `X-Forwarded-For`. Solo se confía en ese
     /// header si se activa `TRUST_PROXY=true`; si no, cualquiera podría falsearlo para esquivar
@@ -28,6 +30,7 @@ impl AppState {
             frontend_url,
             mailer: Mailer::consola(),
             push: PushSender::desactivado(),
+            cloudinary: Cloudinary::desactivado(),
             limiter: Arc::new(RateLimiter::default()),
             trust_proxy: false,
         }

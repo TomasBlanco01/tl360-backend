@@ -16,6 +16,7 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 
 use tl360_backend::agenda::{ahora_local, nombre_dia};
+use tl360_backend::cloudinary::Cloudinary;
 use tl360_backend::auth_extractor::{decode_token, Claims};
 use tl360_backend::{recordatorios, routes, state::AppState};
 
@@ -219,7 +220,7 @@ fn reserva(empresa: i32, f: NaiveDate, hora: &str) -> Value {
 async fn el_registro_publico_no_permite_autoasignarse_superadmin(pool: PgPool) {
     let app = app(pool.clone());
     let (st, _) = call(&app, "POST", "/api/auth/register", None, Some(json!({
-        "nombre": "Intruso", "email": "intruso@test.com", "contraseña": "Clave1234", "rol": "superadmin"
+        "nombre": "Intruso", "email": "intruso@test.com", "contraseña": "Clave1234", "telefono": "2392 411234", "rol": "superadmin"
     }))).await;
     assert_eq!(st, StatusCode::CREATED);
     let rol: String =
@@ -234,7 +235,7 @@ async fn el_registro_publico_no_permite_autoasignarse_superadmin(pool: PgPool) {
 async fn el_registro_publico_crea_administradores_de_comercio(pool: PgPool) {
     let app = app(pool.clone());
     let (st, _) = call(&app, "POST", "/api/auth/register", None, Some(json!({
-        "nombre": "Dueña", "email": "duena@test.com", "contraseña": "Clave1234", "rol": "comercio"
+        "nombre": "Dueña", "email": "duena@test.com", "contraseña": "Clave1234", "telefono": "2392 411234", "rol": "comercio"
     }))).await;
     assert_eq!(st, StatusCode::CREATED);
     let (rol, verificado): (String, bool) =
@@ -252,7 +253,7 @@ async fn el_registro_publico_crea_administradores_de_comercio(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations")]
 async fn el_registro_rechaza_correos_repetidos_sin_importar_mayusculas(pool: PgPool) {
     let app = app(pool);
-    let cuerpo = |e: &str| json!({ "nombre": "Ana", "email": e, "contraseña": "Clave1234" });
+    let cuerpo = |e: &str| json!({ "nombre": "Ana", "email": e, "contraseña": "Clave1234", "telefono": "2392 411234" });
     assert_eq!(
         call(
             &app,
@@ -293,11 +294,21 @@ async fn el_registro_valida_los_datos(pool: PgPool) {
             "POST",
             "/api/auth/register",
             None,
-            Some(json!({ "nombre": nombre, "email": email, "contraseña": clave })),
+            Some(json!({ "nombre": nombre, "email": email, "contraseña": clave, "telefono": "2392 411234" })),
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{nombre}/{email}/{clave}");
         assert!(v["error"].is_string());
+    }
+    // El teléfono es obligatorio y tiene que ser válido.
+    for telefono in [None, Some(""), Some("   "), Some("abc")] {
+        let mut cuerpo = json!({ "nombre": "Ana", "email": "ana@test.com", "contraseña": "Clave1234" });
+        if let Some(t) = telefono {
+            cuerpo["telefono"] = json!(t);
+        }
+        let (st, v) = call(&app, "POST", "/api/auth/register", None, Some(cuerpo)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "teléfono {telefono:?}");
+        assert!(v["error"].as_str().unwrap().contains("eléfono"), "{v}");
     }
 }
 
@@ -310,7 +321,7 @@ async fn el_registro_crea_la_cuenta_sin_verificar_y_genera_token(pool: PgPool) {
         "/api/auth/register",
         None,
         Some(json!({
-            "nombre": "Nueva", "email": "nueva@test.com", "contraseña": "Clave1234"
+            "nombre": "Nueva", "email": "nueva@test.com", "contraseña": "Clave1234", "telefono": "2392 411234"
         })),
     )
     .await;
@@ -4191,6 +4202,20 @@ async fn el_resumen_del_comercio_se_calcula_para_el_periodo_pedido(pool: PgPool)
         .execute(&pool)
         .await
         .unwrap();
+    // El turno atendido fue un corte: el resumen lo cuenta en su servicio.
+    let corte: i32 = sqlx::query_scalar(
+        "INSERT INTO servicio (empresa_id, nombre, duracion_min) VALUES ($1, 'Corte', 30) RETURNING id",
+    )
+    .bind(e.empresa)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE turno SET servicio_id = $1 WHERE empresa_id = $2 AND estado_turno_id = 3")
+        .bind(corte)
+        .bind(e.empresa)
+        .execute(&pool)
+        .await
+        .unwrap();
 
     let uri = format!("/api/empresas/{}/resumen", e.empresa);
     assert_eq!(call(&e.app, "GET", &uri, None, None).await.0, StatusCode::UNAUTHORIZED);
@@ -4207,6 +4232,14 @@ async fn el_resumen_del_comercio_se_calcula_para_el_periodo_pedido(pool: PgPool)
     assert_eq!(r["turnos"]["completados"], 1);
     assert_eq!(r["favoritos_nuevos"], 1);
     assert_eq!(total_de(&r["por_dia"]), 2);
+    assert_eq!(
+        r["por_servicio"],
+        json!([
+            { "servicio": "Corte", "turnos": 1, "completados": 1 },
+            { "servicio": null, "turnos": 1, "completados": 0 }
+        ]),
+        "turnos por servicio, sin contar los cancelados"
+    );
     // Un período elegido por el dueño incluye el turno viejo.
     let desde = hoy - Duration::days(90);
     let (_, r) = call(&e.app, "GET", &format!("{uri}?desde={desde}&hasta={hoy}"), Some(&e.dueno.token), None).await;
@@ -4880,7 +4913,7 @@ async fn una_cuenta_de_comercio_nueva_se_verifica_y_crea_su_comercio(pool: PgPoo
         "POST",
         "/api/auth/register",
         None,
-        Some(json!({ "nombre": "Ana Duena", "email": "ana@comercio.com", "contraseña": "Clave1234", "rol": "comercio" })),
+        Some(json!({ "nombre": "Ana Duena", "email": "ana@comercio.com", "contraseña": "Clave1234", "telefono": "2392 411234", "rol": "comercio" })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
@@ -4923,7 +4956,7 @@ async fn una_cuenta_de_comercio_nueva_se_verifica_y_crea_su_comercio(pool: PgPoo
         "POST",
         "/api/auth/register",
         None,
-        Some(json!({ "nombre": "Beto", "email": "beto@comercio.com", "contraseña": "Clave1234", "rol": "comercio" })),
+        Some(json!({ "nombre": "Beto", "email": "beto@comercio.com", "contraseña": "Clave1234", "telefono": "2392 411234", "rol": "comercio" })),
     )
     .await;
     let (_, r) = call(&e.app, "POST", "/api/auth/reenviar-verificacion", None, Some(json!({ "email": "beto@comercio.com" }))).await;
@@ -5252,9 +5285,11 @@ async fn el_comercio_ve_el_telefono_del_cliente_para_recordarle_por_whatsapp(poo
     assert_eq!(lista[0]["cliente_telefono"], "2392 555000", "el que dejó en el mostrador");
     assert_eq!(lista[1]["cliente_telefono"], "2392 41-1234", "el de la cuenta");
 
-    // Vacío lo borra.
-    let (_, v) = call(&e.app, "PUT", "/api/usuarios/yo", Some(&e.cliente.token), Some(yo(""))).await;
-    assert_eq!(v["telefono"], Value::Null);
+    // Es obligatorio: no se puede dejar vacío y queda el que estaba.
+    let (st, _) = call(&e.app, "PUT", "/api/usuarios/yo", Some(&e.cliente.token), Some(yo(""))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (_, lista) = call(&e.app, "GET", &uri, Some(&e.dueno.token), None).await;
+    assert_eq!(lista[1]["cliente_telefono"], "2392 41-1234");
 }
 
 // ------------------------------------------------------------------ servicios y profesionales
@@ -5312,6 +5347,18 @@ async fn el_dueno_edita_servicios_y_profesionales_y_los_que_quita_se_dan_de_baja
         .await
         .unwrap();
     assert!(!activo, "el servicio quitado queda dado de baja, no borrado");
+
+    // Cada lista se guarda por separado: la que no viene no se toca.
+    let solo_servicios = json!({ "servicios": [{ "id": corte, "nombre": "Corte", "duracion_min": 30 }] });
+    let (s, v) = call(&e.app, "PUT", &url, Some(&e.dueno.token), Some(solo_servicios)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["servicios"][0]["nombre"], "Corte");
+    assert_eq!(v["profesionales"], json!([{ "id": ana, "nombre": "Ana" }]));
+    let solo_profesionales = json!({ "profesionales": [] });
+    let (s, v) = call(&e.app, "PUT", &url, Some(&e.dueno.token), Some(solo_profesionales)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["servicios"].as_array().unwrap().len(), 1);
+    assert_eq!(v["profesionales"], json!([]));
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -5408,31 +5455,74 @@ async fn subir_imagen(app: &Router, token: Option<&str>, bytes: Vec<u8>) -> (Sta
     (status, serde_json::from_slice(&cuerpo).unwrap_or(Value::Null))
 }
 
+/// Pedidos que recibió el Cloudinary falso: (encabezado Authorization, cuerpo).
+type Recibido = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+
+/// Cloudinary falso: responde una URL y guarda lo que recibió, para revisar el pedido.
+async fn cloudinary_falso() -> (String, Recibido) {
+    use axum::{body::Bytes, extract::State, http::HeaderMap, routing::post};
+    let recibido = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let r = recibido.clone();
+    let falso = Router::new()
+        .route(
+            "/upload",
+            post(|State(r): State<Recibido>, h: HeaderMap, cuerpo: Bytes| async move {
+                let auth = h[header::AUTHORIZATION].to_str().unwrap().to_string();
+                r.lock().unwrap().push((auth, cuerpo.to_vec()));
+                axum::Json(json!({ "secure_url": "https://res.cloudinary.com/demo/image/upload/v1/tl360/abc.webp" }))
+            }),
+        )
+        .with_state(r);
+    let escucha = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/upload", escucha.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(escucha, falso).await.unwrap() });
+    (url, recibido)
+}
+
 #[sqlx::test(migrations = "./migrations")]
-async fn una_imagen_subida_se_sirve_con_su_tipo_y_cache_largo(pool: PgPool) {
-    let e = escenario(pool).await;
+async fn una_imagen_subida_va_a_cloudinary_y_devuelve_su_url(pool: PgPool) {
+    let e = escenario(pool.clone()).await;
     let webp = [b"RIFF\x10\0\0\0WEBPVP8 ".as_slice(), &[7u8; 64]].concat();
 
     let (s, _) = subir_imagen(&e.app, None, webp.clone()).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    let (s, _) = subir_imagen(&e.app, Some(&e.dueno.token), b"<svg onload=alert(1)>".to_vec()).await;
+    let (s, _) = subir_imagen(
+        &e.app,
+        Some(&e.dueno.token),
+        b"<svg onload=alert(1)>".to_vec(),
+    )
+    .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "solo imágenes reales");
     let grande = [webp.clone(), vec![0; 300 * 1024]].concat();
     let (s, _) = subir_imagen(&e.app, Some(&e.dueno.token), grande).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "más de 256 KB");
+    let (s, _) = subir_imagen(&e.app, Some(&e.dueno.token), webp.clone()).await;
+    assert_eq!(
+        s,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "sin Cloudinary configurado no se sube"
+    );
 
-    let (s, v) = subir_imagen(&e.app, Some(&e.dueno.token), webp.clone()).await;
+    let (url, recibido) = cloudinary_falso().await;
+    let mut estado = AppState::new(pool, SECRETO.into(), "http://localhost:5173".into());
+    estado.cloudinary = Cloudinary::con_url(&url, "clave", "secreto");
+    let app = routes::build(estado);
+    let (s, v) = subir_imagen(&app, Some(&e.dueno.token), webp.clone()).await;
     assert_eq!(s, StatusCode::CREATED);
-    let req = Request::builder()
-        .uri(format!("/api/imagenes/{}", v["id"]))
-        .body(Body::empty())
-        .unwrap();
-    let res = e.app.clone().oneshot(req).await.unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(res.headers()[header::CONTENT_TYPE], "image/webp");
-    assert!(res.headers()[header::CACHE_CONTROL].to_str().unwrap().contains("immutable"));
-    assert_eq!(res.into_body().collect().await.unwrap().to_bytes().as_ref(), webp.as_slice());
+    assert_eq!(
+        v["url"],
+        "https://res.cloudinary.com/demo/image/upload/v1/tl360/abc.webp"
+    );
 
-    let (s, _) = call(&e.app, "GET", "/api/imagenes/999999", None, None).await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
+    let pedidos = recibido.lock().unwrap();
+    assert_eq!(pedidos.len(), 1);
+    let (auth, cuerpo) = &pedidos[0];
+    assert_eq!(
+        auth, "Basic Y2xhdmU6c2VjcmV0bw==",
+        "clave:secreto en autenticación básica"
+    );
+    let cuerpo = String::from_utf8_lossy(cuerpo);
+    assert!(cuerpo.contains("name=\"file\"") && cuerpo.contains("Content-Type: image/webp"));
+    assert!(cuerpo.contains("name=\"folder\"") && cuerpo.contains("tl360"));
+    assert!(cuerpo.contains("WEBPVP8 "), "se manda el archivo tal cual");
 }
