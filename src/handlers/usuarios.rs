@@ -229,8 +229,7 @@ pub async fn actualizar_perfil(
     .await?;
     if let Some(email) = correo_nuevo {
         let token = crate::handlers::auth::emitir_token_verificacion(&state, user.id).await?;
-        crate::handlers::auth::enviar_correo_verificacion(&state, &perfil.nombre, &email, &token)
-            .await;
+        crate::handlers::auth::enviar_correo_verificacion(&state, &perfil.nombre, &email, &token);
     }
     Ok(Json(perfil))
 }

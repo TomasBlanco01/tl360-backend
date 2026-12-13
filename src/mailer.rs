@@ -114,10 +114,14 @@ impl Mailer {
             .map_err(|e| format!("SMTP rechazó el correo: {e}"))
     }
 
-    pub async fn enviar_o_loggear(&self, para: &str, asunto: &str, cuerpo: String) {
-        if let Err(e) = self.enviar(para, asunto, cuerpo).await {
-            tracing::error!("no se pudo enviar el correo a {para}: {e}");
-        }
+    /// Envía en segundo plano: un servidor SMTP lento o bloqueado no debe demorar la respuesta.
+    pub fn enviar_o_loggear(&self, para: &str, asunto: &str, cuerpo: String) {
+        let (mailer, para, asunto) = (self.clone(), para.to_string(), asunto.to_string());
+        tokio::spawn(async move {
+            if let Err(e) = mailer.enviar(&para, &asunto, cuerpo).await {
+                tracing::error!("no se pudo enviar el correo a {para}: {e}");
+            }
+        });
     }
 
     fn consola_con(remitente: Mailbox) -> Self {

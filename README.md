@@ -143,7 +143,7 @@ DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5433/tl360?sslmode=disable"
 | `CORS_ORIGINS` | `FRONTEND_URL` | orígenes permitidos para llamar a la API desde un navegador (separados por coma) |
 | `TRUST_PROXY` | `false` | `true` detrás de Render/proxy: toma la IP real de `X-Forwarded-For` para los límites de intentos |
 | `SMTP_HOST` | - | servidor SMTP; sin esta variable los correos se escriben en el log |
-| `SMTP_PORT` | `587` | puerto SMTP (587 STARTTLS, 465 wrapper) |
+| `SMTP_PORT` | `587` | puerto SMTP (587 STARTTLS, 465 wrapper). En Render gratuito están bloqueados: usar Brevo con `2525` |
 | `SMTP_TLS` | `starttls` | `starttls`, `wrapper` (465) o `none` (solo local) |
 | `SMTP_USERNAME` / `SMTP_PASSWORD` | - | credenciales SMTP; si faltan se conecta sin autenticación |
 | `SMTP_FROM` | `TL360 <no-reply@tl360.local>` | remitente (`Nombre <correo>`) |

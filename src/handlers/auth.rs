@@ -117,7 +117,7 @@ pub async fn register(
     // RF-01: la cuenta nace sin verificar. El enlace viaja por correo y es obligatorio confirmarlo
     // antes de reservar/cancelar turnos.
     let token = emitir_token_verificacion(&state, user.id).await?;
-    enviar_correo_verificacion(&state, &user.nombre, &user.email, &token).await;
+    enviar_correo_verificacion(&state, &user.nombre, &user.email, &token);
 
     let mut respuesta = json!({ "message": "Usuario registrado correctamente. Te enviamos un correo para verificar tu cuenta.", "user": user });
     if let Some(token) = token_para_desarrollo(&state, &token) {
@@ -159,7 +159,7 @@ pub(crate) async fn emitir_token_verificacion(state: &AppState, usuario_id: i32)
     Ok(token)
 }
 
-pub(crate) async fn enviar_correo_verificacion(state: &AppState, nombre: &str, email: &str, token: &str) {
+pub(crate) fn enviar_correo_verificacion(state: &AppState, nombre: &str, email: &str, token: &str) {
     let enlace = format!(
         "{}/auth/verificar?token={token}",
         state.frontend_url.trim_end_matches('/')
@@ -167,8 +167,7 @@ pub(crate) async fn enviar_correo_verificacion(state: &AppState, nombre: &str, e
     let cuerpo = crate::mailer::cuerpo_verificacion(nombre, &enlace);
     state
         .mailer
-        .enviar_o_loggear(email, "Verificá tu cuenta de TL360", cuerpo)
-        .await;
+        .enviar_o_loggear(email, "Verificá tu cuenta de TL360", cuerpo);
 }
 
 /// Mismo criterio que la verificación: al pedir un recupero nuevo, los enlaces anteriores dejan de
@@ -195,7 +194,7 @@ async fn emitir_token_reset(state: &AppState, usuario_id: i32) -> AppResult<Stri
     Ok(token)
 }
 
-async fn enviar_correo_reset(state: &AppState, nombre: &str, email: &str, token: &str) {
+fn enviar_correo_reset(state: &AppState, nombre: &str, email: &str, token: &str) {
     let enlace = format!(
         "{}/auth/reset?token={token}",
         state.frontend_url.trim_end_matches('/')
@@ -203,8 +202,7 @@ async fn enviar_correo_reset(state: &AppState, nombre: &str, email: &str, token:
     let cuerpo = crate::mailer::cuerpo_reset(nombre, &enlace);
     state
         .mailer
-        .enviar_o_loggear(email, "Recuperá tu contraseña de TL360", cuerpo)
-        .await;
+        .enviar_o_loggear(email, "Recuperá tu contraseña de TL360", cuerpo);
 }
 
 pub async fn login(
@@ -341,7 +339,7 @@ pub async fn reenviar_verificacion(
     let mut respuesta = json!({ "message": "Si el correo está registrado y pendiente de verificación, te enviamos un nuevo enlace." });
     if let Some((usuario_id, nombre, email)) = pendiente {
         let token = emitir_token_verificacion(&state, usuario_id).await?;
-        enviar_correo_verificacion(&state, &nombre, &email, &token).await;
+        enviar_correo_verificacion(&state, &nombre, &email, &token);
         if let Some(token) = token_para_desarrollo(&state, &token) {
             respuesta["token_verificacion"] = json!(token);
         }
@@ -397,7 +395,7 @@ pub async fn forgot_password(
 
     if let Some((usuario_id, nombre, email)) = usuario {
         let token = emitir_token_reset(&state, usuario_id).await?;
-        enviar_correo_reset(&state, &nombre, &email, &token).await;
+        enviar_correo_reset(&state, &nombre, &email, &token);
     }
 
     Ok(Json(

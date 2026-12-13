@@ -208,7 +208,7 @@ async fn avisar_resolucion(state: &AppState, empresa_id: i32, motivo_rechazo: Op
             } else {
                 "Solicitud de verificación rechazada"
             };
-            state.mailer.enviar_o_loggear(&email, asunto, cuerpo).await;
+            state.mailer.enviar_o_loggear(&email, asunto, cuerpo);
         }
         Ok(None) => {}
         Err(e) => tracing::warn!("no se pudo preparar el aviso de verificación: {e}"),

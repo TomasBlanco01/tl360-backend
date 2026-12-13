@@ -294,8 +294,7 @@ pub async fn cargar_turno(
         );
         state
             .mailer
-            .enviar_o_loggear(email, "Tu turno en TL360 quedó confirmado", cuerpo)
-            .await;
+            .enviar_o_loggear(email, "Tu turno en TL360 quedó confirmado", cuerpo);
     }
     Ok((
         StatusCode::CREATED,
@@ -332,8 +331,7 @@ async fn enviar_confirmacion(
             );
             state
                 .mailer
-                .enviar_o_loggear(&email, "Tu turno en TL360 quedó confirmado", cuerpo)
-                .await;
+                .enviar_o_loggear(&email, "Tu turno en TL360 quedó confirmado", cuerpo);
             if let Some(dueno_id) = dueno_id {
                 let cuerpo = format!(
                     "{} reservó para el {fecha} a las {hora} en {comercio}",
@@ -541,8 +539,7 @@ pub async fn cancelar_turno(
             );
             state
                 .mailer
-                .enviar_o_loggear(email, "Tu turno en TL360 fue cancelado", cuerpo)
-                .await;
+                .enviar_o_loggear(email, "Tu turno en TL360 fue cancelado", cuerpo);
         }
         if let Some(cliente_id) = turno.cliente_id {
             let cuerpo = format!(
@@ -572,8 +569,7 @@ pub async fn cancelar_turno(
         if let Some(email) = &turno.cliente_email {
             state
                 .mailer
-                .enviar_o_loggear(email, "Tu turno en TL360 fue cancelado", cuerpo)
-                .await;
+                .enviar_o_loggear(email, "Tu turno en TL360 fue cancelado", cuerpo);
         }
         if let Some(dueno_id) = turno.dueno_id {
             let cuerpo = format!(
