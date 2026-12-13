@@ -112,7 +112,8 @@ pub async fn register(
     .bind(rol)
     .bind(body.telefono.trim())
     .fetch_one(&state.db)
-    .await?;
+    .await
+    .map_err(crate::handlers::usuarios::correo_repetido)?;
 
     // RF-01: la cuenta nace sin verificar. El enlace viaja por correo y es obligatorio confirmarlo
     // antes de reservar/cancelar turnos.
@@ -276,7 +277,7 @@ pub struct VerificarEmailRequest {
     token: String,
 }
 
-/// RF-01: confirma la cuenta con el token de un solo uso (24 h). Dos pedidos simultáneos con
+/// RF-01: confirma la cuenta con el token de un solo uso (1 h). Dos pedidos simultáneos con
 /// el mismo token no pueden consumirlo ambos (UPDATE ... RETURNING atómico, igual que el reset).
 pub async fn verificar_email(
     State(state): State<AppState>,

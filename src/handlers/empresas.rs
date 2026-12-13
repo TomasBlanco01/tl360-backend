@@ -435,6 +435,9 @@ const PALABRAS_VACIAS: &[&str] = &[
     "hacer", "hacerme",
 ];
 
+/// Cada palabra se compara con miles de comercios: un texto más largo solo haría lenta la consulta.
+const MAX_BUSQUEDA: usize = 80;
+
 /// Términos de búsqueda, con un prefijo que dice cómo se buscan:
 /// - sin prefijo: lo escrito, como comienzo de palabra ("pelu" encuentra "Peluquería", pero "uñas"
 ///   no encuentra "vacunas"), en nombre, rubro, etiquetas y descripción;
@@ -447,6 +450,7 @@ fn expandir_busqueda(q: &str) -> Option<Vec<String>> {
     if base.is_empty() {
         return None;
     }
+    let base: String = base.chars().take(MAX_BUSQUEDA).collect();
     let mut terminos: Vec<String> = Vec::new();
     let mut agregar = |valor: String| {
         let palabra = valor.trim_start_matches(['=', '!']);
@@ -586,7 +590,7 @@ pub async fn get_empresas(
 ) -> AppResult<Json<Vec<Empresa>>> {
     // La bandeja de moderación (pendientes, rechazados) es solo del superadmin.
     if f.verificado_estado.as_deref().is_some_and(|s| !s.trim().is_empty())
-        && !user.as_ref().is_some_and(|u| u.rol == "superadmin")
+        && !user.as_ref().ok_or(AppError::Unauthorized)?.rol.eq("superadmin")
     {
         return Err(AppError::sin_permisos());
     }
@@ -881,6 +885,18 @@ fn validar_modo_contacto(valor: &Option<String>) -> AppResult<Option<&str>> {
     }
 }
 
+/// Dígito verificador del CUIT (módulo 11), la misma cuenta que hace el front.
+fn cuit_verifica(digitos: &str) -> bool {
+    let d: Vec<u32> = digitos.chars().filter_map(|c| c.to_digit(10)).collect();
+    let suma: u32 = [5, 4, 3, 2, 7, 6, 5, 4, 3, 2].iter().zip(&d).map(|(p, n)| p * n).sum();
+    let esperado = match suma % 11 {
+        0 => 0,
+        1 => 9,
+        r => 11 - r,
+    };
+    d.get(10) == Some(&esperado)
+}
+
 /// CUIT: se acepta con guiones o espacios y se guarda solo con sus 11 dígitos.
 pub(crate) fn normalizar_cuit(valor: &Option<String>) -> AppResult<Option<String>> {
     match valor.as_deref().map(str::trim) {
@@ -889,6 +905,11 @@ pub(crate) fn normalizar_cuit(valor: &Option<String>) -> AppResult<Option<String
             let digitos: String = v.chars().filter(|c| c.is_ascii_digit()).collect();
             if digitos.len() != 11 {
                 return Err(AppError::BadRequest("El CUIT debe tener 11 dígitos".into()));
+            }
+            if !cuit_verifica(&digitos) {
+                return Err(AppError::BadRequest(
+                    "El CUIT no es válido: revisá los números".into(),
+                ));
             }
             Ok(Some(digitos))
         }
@@ -1154,6 +1175,7 @@ pub async fn create_empresa(
     } else {
         Some(user.id)
     };
+    verificar_cuenta_de_dueno(&state, usuario_id).await?;
     // Solo el superadmin puede fijar el estado de verificación en el alta; el resto nace sin solicitar.
     let cuit = normalizar_cuit(&body.cuit)?;
     let estado = if user.rol == "superadmin" {
@@ -1208,6 +1230,22 @@ fn fk_a_bad_request(e: sqlx::Error) -> AppError {
     }
 }
 
+/// Un comercio asignado a un cliente quedaría sin nadie que pueda administrarlo.
+async fn verificar_cuenta_de_dueno(state: &AppState, usuario_id: Option<i32>) -> AppResult<()> {
+    let Some(id) = usuario_id else { return Ok(()) };
+    let rol = sqlx::query_scalar::<_, String>("SELECT rol FROM usuario WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?;
+    if matches!(rol.as_deref(), Some("admin" | "superadmin")) {
+        Ok(())
+    } else {
+        Err(AppError::BadRequest(
+            "El dueño tiene que ser una cuenta de comercio".into(),
+        ))
+    }
+}
+
 pub(crate) async fn verificar_dueno(
     state: &AppState,
     user: &CurrentUser,
@@ -1242,19 +1280,32 @@ pub async fn update_empresa(
     } else {
         None
     };
+    verificar_cuenta_de_dueno(&state, nuevo_dueno).await?;
     // El CUIT lo puede cargar el dueño; el estado solo lo cambia el superadmin (y sincroniza el sello).
     let cuit = normalizar_cuit(&body.cuit)?;
     let nuevo_estado = if user.rol == "superadmin" {
         validar_estado_verificacion(&body.verificado_estado)?.map(str::to_string)
     } else {
-        None
+        // El sello vale para el CUIT y la constancia que se revisaron: si el dueño los cambia, lo
+        // pierde hasta volver a pedirlo.
+        sqlx::query_scalar::<_, bool>(
+            "SELECT verificado AND (COALESCE($2, cuit) IS DISTINCT FROM cuit \
+                OR COALESCE($3, url_cuit) IS DISTINCT FROM url_cuit) FROM empresa WHERE id = $1",
+        )
+        .bind(id)
+        .bind(cuit.as_deref())
+        .bind(limpio(&body.url_cuit))
+        .fetch_one(&state.db)
+        .await?
+        .then(|| "sin_solicitar".to_string())
     };
     let etiquetas = normalizar_etiquetas(&body.etiquetas)?;
     let modo_contacto = validar_modo_contacto(&body.modo_contacto)?;
 
     let mut tx = state.db.begin().await?;
     sqlx::query(
-        "UPDATE empresa SET nombre=$1, direccion=$2, slogan=$3, duracion_turno_min=$4::int2, \
+        "UPDATE empresa SET nombre=$1, direccion=$2, slogan=$3, \
+         duracion_turno_min=COALESCE($4::int2, duracion_turno_min), \
          rubro_id=$5, usuario_id=COALESCE($6, usuario_id), \
          turnos_habilitados=COALESCE($7, turnos_habilitados), \
          descripcion=COALESCE($8, descripcion), cuit=COALESCE($9, cuit), \
@@ -1369,14 +1420,27 @@ pub struct TurnoRecibido {
     duracion_min: Option<i32>,
 }
 
-/// Turnos próximos de un comercio, para su dueño (o un superadmin). Los cancelados no se listan.
+#[derive(Deserialize)]
+pub struct TurnosEmpresaQuery {
+    anteriores: Option<bool>,
+}
+
+/// Turnos de un comercio, para su dueño (o un superadmin): los de hoy en adelante o, con
+/// `?anteriores=true`, los últimos 200 de días pasados, para marcar la asistencia. Los cancelados no
+/// se listan.
 pub async fn get_turnos_empresa(
     user: CurrentUser,
     State(state): State<AppState>,
     Path(id): Path<i32>,
+    Query(q): Query<TurnosEmpresaQuery>,
 ) -> AppResult<Json<Vec<TurnoRecibido>>> {
     verificar_dueno(&state, &user, id).await?;
-    let rows = sqlx::query_as::<_, TurnoRecibido>(
+    let periodo = if q.anteriores.unwrap_or(false) {
+        "t.fecha < $2 ORDER BY t.fecha DESC, t.hora DESC LIMIT 200"
+    } else {
+        "t.fecha >= $2 ORDER BY t.fecha, t.hora"
+    };
+    let rows = sqlx::query_as::<_, TurnoRecibido>(&format!(
         "SELECT t.id, t.fecha, t.hora, et.nombre AS estado, \
                 COALESCE(u.nombre, t.cliente_nombre)::text AS cliente_nombre, \
                 COALESCE(u.email, t.cliente_email)::text AS cliente_email, \
@@ -1388,9 +1452,8 @@ pub async fn get_turnos_empresa(
          LEFT JOIN usuario u ON u.id = t.usuario_id \
          LEFT JOIN servicio s ON s.id = t.servicio_id \
          LEFT JOIN profesional p ON p.id = t.profesional_id \
-         WHERE t.empresa_id = $1 AND et.nombre <> 'cancelado' AND t.fecha >= $2 \
-         ORDER BY t.fecha, t.hora",
-    )
+         WHERE t.empresa_id = $1 AND et.nombre <> 'cancelado' AND {periodo}",
+    ))
     .bind(id)
     .bind(crate::agenda::ahora_local().date())
     .fetch_all(&state.db)

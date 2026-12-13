@@ -74,9 +74,12 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let estado = AppState::from_ref(state);
         if estado.trust_proxy {
+            // Render publica detrás de Cloudflare, que pisa siempre `cf-connecting-ip`; en cambio, el
+            // primer valor de `x-forwarded-for` lo puede inventar el cliente para saltear los límites.
             if let Some(ip) = parts
                 .headers
-                .get("x-forwarded-for")
+                .get("cf-connecting-ip")
+                .or_else(|| parts.headers.get("x-forwarded-for"))
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.split(',').next())
                 .map(|s| s.trim().to_string())

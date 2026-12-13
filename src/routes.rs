@@ -130,7 +130,8 @@ pub fn build(state: AppState) -> Router {
                 .route("/reservar", post(turnos::reservar_turno))
                 .route("/mis-turnos", get(turnos::get_mis_turnos))
                 .route("/ocupados", get(turnos::get_turnos_ocupados))
-                .route("/cancelar/:id", delete(turnos::cancelar_turno)),
+                .route("/cancelar/:id", delete(turnos::cancelar_turno))
+                .route("/:id/estado", put(turnos::marcar_asistencia)),
         );
 
     Router::new()
@@ -138,5 +139,6 @@ pub fn build(state: AppState) -> Router {
         .route("/health", get(health::health))
         .route("/health/live", get(health::live))
         .nest("/api", api)
+        .layer(axum::middleware::map_response(crate::errors::errores_en_json))
         .with_state(state)
 }

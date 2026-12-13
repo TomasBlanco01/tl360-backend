@@ -89,6 +89,16 @@ pub struct Perfil {
     telefono: Option<String>,
 }
 
+/// El índice único del correo cubre dos altas simultáneas (doble clic) que pasaron la consulta previa.
+pub(crate) fn correo_repetido(e: sqlx::Error) -> AppError {
+    match &e {
+        sqlx::Error::Database(d) if d.code().as_deref() == Some("23505") => {
+            AppError::Conflict("Ese correo ya está registrado".into())
+        }
+        _ => AppError::Db(e),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct EliminarCuenta {
     password: String,
@@ -126,6 +136,11 @@ pub async fn eliminar_cuenta(
     .bind(ahora)
     .execute(&mut *tx)
     .await?;
+    // Antes que los turnos: la calificación los referencia junto con el usuario.
+    sqlx::query("DELETE FROM calificacion WHERE usuario_id = $1")
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
     // turno_origen_ck: un turno sin cuenta es de mostrador y lleva un nombre.
     sqlx::query(
         "UPDATE turno SET usuario_id = NULL, origen = 'mostrador', \
@@ -202,12 +217,7 @@ pub async fn actualizar_perfil(
                 .bind(user.id)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| match &e {
-                    sqlx::Error::Database(d) if d.code().as_deref() == Some("23505") => {
-                        AppError::Conflict("Ya existe una cuenta con ese correo".into())
-                    }
-                    _ => AppError::Db(e),
-                })?;
+                .map_err(correo_repetido)?;
             correo_nuevo = Some(email.to_string());
         }
     }
@@ -333,7 +343,8 @@ pub async fn crear_usuario(
         .bind(&hash)
         .bind(rol)
         .execute(&state.db)
-        .await?;
+        .await
+        .map_err(correo_repetido)?;
 
     Ok((
         StatusCode::CREATED,

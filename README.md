@@ -106,13 +106,13 @@ levantarlo con `pg_ctl`, que baja los permisos, y después basta con volver a co
 DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5433/tl360?sslmode=disable" cargo test
 ```
 
-- **53 unitarias** (sin base de datos): reglas de agenda (grilla, cierre, día sin atención, anticipación de
+- **55 unitarias** (sin base de datos): reglas de agenda (grilla, cierre, día sin atención, feriados, anticipación de
   cancelación), validaciones (incluidos los largos máximos de cada `VARCHAR(N)`), JWT (vencido, otro secreto,
   `alg=none`), límite de intentos, parseo de horarios, franjas superpuestas, composición de los correos, cifrado
   Web Push (RFC 8188/8291), VAPID, allowlist de endpoints push, período del resumen del comercio,
   normalización/límites de etiquetas RF-18, rango de anticipación del recordatorio RF-03, duración de un servicio
   antes del cierre y tipo de imagen por su firma.
-- **91 de integración** (`tests/api.rs`): cada test crea una base PostgreSQL propia con las migraciones aplicadas
+- **98 de integración** (`tests/api.rs`): cada test crea una base PostgreSQL propia con las migraciones aplicadas
   (`#[sqlx::test]`) y llama a la API real: registro y login, verificación de email (RF-01, vencimiento 1 h y
   reenvío que invalida el anterior), Mis datos (perfil y contraseña), bloqueo de turnos sin verificar,
   verificación comercial con CUIT y rechazo con motivo (RF-15), turnos de mostrador con nota (RF-04),
@@ -141,7 +141,7 @@ DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5433/tl360?sslmode=disable"
 | `DB_MAX_CONNECTIONS` | `10` | tamaño del pool |
 | `APP_ENV` | — | con `production` el servidor no arranca si `JWT_SECRET` tiene menos de 32 caracteres |
 | `CORS_ORIGINS` | `FRONTEND_URL` | orígenes permitidos para llamar a la API desde un navegador (separados por coma) |
-| `TRUST_PROXY` | `false` | `true` detrás de Render/proxy: toma la IP real de `X-Forwarded-For` para los límites de intentos |
+| `TRUST_PROXY` | `false` | `true` detrás de Render/proxy: toma la IP real de `CF-Connecting-IP` (o `X-Forwarded-For`) para los límites de intentos |
 | `SMTP_HOST` | - | servidor SMTP; sin esta variable los correos se escriben en el log |
 | `SMTP_PORT` | `587` | puerto SMTP (587 STARTTLS, 465 wrapper). En Render gratuito están bloqueados: usar Brevo con `2525` |
 | `SMTP_TLS` | `starttls` | `starttls`, `wrapper` (465) o `none` (solo local) |
@@ -157,11 +157,16 @@ DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5433/tl360?sslmode=disable"
   (contiguas, como 09:00-13:00 y 13:00-17:00, sí se aceptan).
 - **Reservas (RF-03/04):** el día debe tener horario cargado, la hora debe caer dentro de una franja, entrar completa
   antes del cierre y estar en la grilla (inicio de franja + múltiplos de `duracion_turno_min`, 30 min si no está
-  definida). El front usa la misma grilla. Dos pedidos simultáneos por el mismo horario: uno confirma y el otro 409.
+  definida). El front usa la misma grilla. Cada cliente tiene hasta 3 turnos próximos por comercio y reserva hasta un año antes. Dos pedidos simultáneos por el mismo horario: uno confirma y el otro 409.
+  Los feriados nacionales (Ley 27.399, calculados por regla en `agenda.rs` y en `lib/turnos.ts` del front) no
+  toman turnos; no incluye puentes turísticos ni feriados por decreto.
+- **Asistencia:** `PUT /turnos/:id/estado` con `{ "estado": "completado" | "no_asistio" }` (dueño o superadmin),
+  desde que llega el horario del turno; se puede corregir, pero no marcar ausente a quien ya calificó (409).
 - **Turnos de mostrador (RF-04):** `POST /empresas/:id/turnos` (dueño o superadmin) agenda un turno con
   `origen = 'mostrador'` para alguien sin cuenta, con `cliente_nombre`, `cliente_email` y `nota` opcionales; usa la
   misma grilla y el mismo índice único que la reserva online (`origen = 'online'`). `GET /empresas/:id/turnos`
-  devuelve el correo de contacto, el `origen`, la `nota` y `sin_cuenta`.
+  devuelve el correo de contacto, el `origen`, la `nota` y `sin_cuenta` de los turnos de hoy en adelante; con
+  `?anteriores=true`, los últimos 200 de días pasados.
 - **Resumen del comercio:** `GET /empresas/:id/resumen?desde=&hasta=` (dueño o superadmin; sin fechas, los últimos
   30 días; hasta un año) calcula a pedido los turnos online y de mostrador, cancelados, atendidos, calificaciones y
   favoritos nuevos del período. No se guarda: el panel lo descarga en PDF.

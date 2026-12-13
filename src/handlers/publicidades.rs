@@ -41,6 +41,9 @@ pub(crate) fn validar_vigencia(inicio: Option<NaiveDate>, fin: Option<NaiveDate>
             ));
         }
     }
+    if fin.is_some_and(|f| f < crate::agenda::ahora_local().date()) {
+        return Err(AppError::BadRequest("La fecha de fin ya pasó".into()));
+    }
     Ok(())
 }
 

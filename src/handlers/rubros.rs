@@ -54,6 +54,21 @@ fn nombre_repetido(e: sqlx::Error) -> AppError {
     }
 }
 
+/// El índice único distingue mayúsculas: "peluquerías" entraría como un rubro más.
+async fn nombre_libre(state: &AppState, nombre: &str, excepto: Option<i32>) -> AppResult<()> {
+    let repetido = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM rubro WHERE lower(nombre) = lower($1) AND id IS DISTINCT FROM $2)",
+    )
+    .bind(nombre)
+    .bind(excepto)
+    .fetch_one(&state.db)
+    .await?;
+    if repetido {
+        return Err(AppError::Conflict("Ya existe un rubro con ese nombre".into()));
+    }
+    Ok(())
+}
+
 fn nombre_valido(body: &RubroRequest) -> AppResult<&str> {
     let nombre = body.nombre.trim();
     if nombre.is_empty() {
@@ -70,6 +85,7 @@ pub async fn crear_rubro(
 ) -> AppResult<(StatusCode, Json<Rubro>)> {
     require_role(&user, &["superadmin"])?;
     let nombre = nombre_valido(&body)?;
+    nombre_libre(&state, nombre, None).await?;
     let row = sqlx::query_as::<_, Rubro>("INSERT INTO rubro (nombre) VALUES ($1) RETURNING id, nombre")
         .bind(nombre)
         .fetch_one(&state.db)
@@ -86,6 +102,7 @@ pub async fn actualizar_rubro(
 ) -> AppResult<Json<Rubro>> {
     require_role(&user, &["superadmin"])?;
     let nombre = nombre_valido(&body)?;
+    nombre_libre(&state, nombre, Some(id)).await?;
     let row = sqlx::query_as::<_, Rubro>(
         "UPDATE rubro SET nombre = $1 WHERE id = $2 RETURNING id, nombre",
     )

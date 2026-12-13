@@ -10,7 +10,7 @@ use sqlx::FromRow;
 
 use crate::agenda::{
     ahora_local, minutos, nombre_dia, puede_cancelar, texto_anticipacion, validar_slot,
-    PASO_POR_DEFECTO_MIN,
+    MAX_TURNOS_PROXIMOS, PASO_POR_DEFECTO_MIN,
 };
 use crate::auth_extractor::CurrentUser;
 use crate::errors::{AppError, AppJson, AppResult};
@@ -88,6 +88,23 @@ async fn agendar(
     .await?;
     validar_slot(fecha, hora, paso, duracion, &franjas, ahora_local())
         .map_err(AppError::BadRequest)?;
+
+    if let Some(usuario_id) = cliente.usuario_id {
+        let proximos = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM turno WHERE empresa_id = $1 AND usuario_id = $2 \
+               AND estado_turno_id = 1 AND (fecha + hora) > $3",
+        )
+        .bind(empresa_id)
+        .bind(usuario_id)
+        .bind(ahora_local())
+        .fetch_one(&mut *tx)
+        .await?;
+        if proximos >= MAX_TURNOS_PROXIMOS {
+            return Err(AppError::BadRequest(format!(
+                "Ya tenés {MAX_TURNOS_PROXIMOS} turnos próximos en este comercio. Para sacar otro, cancelá uno o pedíselo al comercio"
+            )));
+        }
+    }
 
     let profesionales = sqlx::query_scalar::<_, i32>(
         "SELECT id FROM profesional WHERE empresa_id = $1 AND activo ORDER BY id",
@@ -449,6 +466,59 @@ pub async fn get_turnos_ocupados(
             })
             .collect(),
     ))
+}
+
+#[derive(Deserialize)]
+pub struct AsistenciaRequest {
+    estado: String,
+}
+
+/// El comercio marca si la persona vino (`completado`) o no (`no_asistio`), una vez llegado el
+/// horario del turno. Puede corregirse; lo que no se puede es marcar ausente a quien ya calificó.
+pub async fn marcar_asistencia(
+    user: CurrentUser,
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+    AppJson(body): AppJson<AsistenciaRequest>,
+) -> AppResult<Json<Value>> {
+    if !matches!(body.estado.as_str(), "completado" | "no_asistio") {
+        return Err(AppError::BadRequest(
+            "El estado debe ser 'completado' o 'no_asistio'".into(),
+        ));
+    }
+    let (empresa_id, fecha, hora, cancelado, calificado) =
+        sqlx::query_as::<_, (i32, NaiveDate, NaiveTime, bool, bool)>(
+            "SELECT t.empresa_id, t.fecha, t.hora, t.estado_turno_id = 2, \
+                    EXISTS (SELECT 1 FROM calificacion k WHERE k.turno_id = t.id) \
+             FROM turno t WHERE t.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or(AppError::NotFound("Turno no encontrado".into()))?;
+    crate::handlers::empresas::verificar_dueno(&state, &user, empresa_id).await?;
+    if cancelado {
+        return Err(AppError::BadRequest("Ese turno está cancelado".into()));
+    }
+    if fecha.and_time(hora) > ahora_local() {
+        return Err(AppError::BadRequest(
+            "Vas a poder marcarlo cuando llegue el horario del turno".into(),
+        ));
+    }
+    if calificado && body.estado == "no_asistio" {
+        return Err(AppError::Conflict(
+            "El cliente ya calificó este turno: no se puede marcar como ausente".into(),
+        ));
+    }
+    sqlx::query(
+        "UPDATE turno SET estado_turno_id = (SELECT id FROM estado_turno WHERE nombre = $2) \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&body.estado)
+    .execute(&state.db)
+    .await?;
+    Ok(Json(json!({ "id": id, "estado": body.estado })))
 }
 
 #[derive(FromRow)]

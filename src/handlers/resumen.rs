@@ -66,7 +66,10 @@ pub struct Resumen {
 /// Sin fechas: los últimos 30 días hasta hoy. Las fechas son inclusivas.
 fn periodo(p: &Periodo, hoy: NaiveDate) -> AppResult<(NaiveDate, NaiveDate)> {
     let hasta = p.hasta.unwrap_or(hoy);
-    let desde = p.desde.unwrap_or(hasta - Duration::days(29));
+    let desde = p
+        .desde
+        .or_else(|| hasta.checked_sub_signed(Duration::days(29)))
+        .unwrap_or(hasta);
     if hasta < desde {
         return Err(AppError::BadRequest(
             "La fecha de fin no puede ser anterior a la de inicio".into(),

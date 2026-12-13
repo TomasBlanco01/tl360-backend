@@ -52,7 +52,7 @@ async fn enviar_pendientes(state: &AppState) -> usize {
     for turno in turnos {
         let cuerpo = format!(
             "{} a las {} en {}",
-            si_es_hoy(turno.fecha, desde.date()),
+            cuando(turno.fecha, desde.date()),
             turno.hora.format("%H:%M"),
             turno.empresa_nombre
         );
@@ -76,11 +76,16 @@ async fn enviar_pendientes(state: &AppState) -> usize {
     enviados
 }
 
-fn si_es_hoy(fecha: NaiveDate, hoy: NaiveDate) -> &'static str {
-    if fecha == hoy {
-        "Hoy"
-    } else {
-        "Mañana"
+/// La anticipación llega a una semana: más allá de mañana se dice la fecha.
+fn cuando(fecha: NaiveDate, hoy: NaiveDate) -> String {
+    match (fecha - hoy).num_days() {
+        0 => "Hoy".into(),
+        1 => "Mañana".into(),
+        _ => format!(
+            "El {} {}",
+            crate::agenda::nombre_dia(fecha).to_lowercase(),
+            fecha.format("%d/%m")
+        ),
     }
 }
 
@@ -190,10 +195,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn el_texto_del_recordatorio_distingue_hoy_de_manana() {
+    fn el_texto_del_recordatorio_dice_cuando_es() {
         let hoy = NaiveDate::from_ymd_opt(2026, 10, 19).unwrap();
-        assert_eq!(si_es_hoy(hoy, hoy), "Hoy");
-        assert_eq!(si_es_hoy(hoy + chrono::Duration::days(1), hoy), "Mañana");
+        assert_eq!(cuando(hoy, hoy), "Hoy");
+        assert_eq!(cuando(hoy + chrono::Duration::days(1), hoy), "Mañana");
+        assert_eq!(
+            cuando(hoy + chrono::Duration::days(3), hoy),
+            "El jueves 22/10"
+        );
     }
 
     #[test]

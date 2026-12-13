@@ -46,6 +46,12 @@ impl IntoResponse for AppError {
             AppError::Conflict(m) => (StatusCode::CONFLICT, m.clone()),
             AppError::TooManyRequests(m) => (StatusCode::TOO_MANY_REQUESTS, m.clone()),
             AppError::NoDisponible(m) => (StatusCode::SERVICE_UNAVAILABLE, m.clone()),
+            // Datos que PostgreSQL no admite: un carácter nulo en un texto o una fecha fuera de su rango.
+            AppError::Db(sqlx::Error::Database(d))
+                if matches!(d.code().as_deref(), Some("22021" | "22008")) =>
+            {
+                (StatusCode::BAD_REQUEST, DATO_INVALIDO.to_string())
+            }
             AppError::Db(e) => {
                 tracing::error!("db error: {e}");
                 (
@@ -68,6 +74,8 @@ impl IntoResponse for AppError {
 pub type AppResult<T> = Result<T, AppError>;
 
 /// Mensaje único de los 403: habla de permisos, no de quién es dueño de qué.
+const DATO_INVALIDO: &str = "Falta algún dato o tiene un formato inválido";
+
 pub const SIN_PERMISOS: &str = "No tenés los permisos para realizar esta acción";
 
 impl AppError {
@@ -84,7 +92,8 @@ impl AppError {
 
 impl From<axum::extract::rejection::JsonRejection> for AppError {
     fn from(r: axum::extract::rejection::JsonRejection) -> Self {
-        AppError::BadRequest(format!("JSON inválido: {}", r.body_text()))
+        tracing::warn!("cuerpo inválido: {}", r.body_text());
+        AppError::BadRequest(DATO_INVALIDO.into())
     }
 }
 
@@ -93,3 +102,23 @@ impl From<axum::extract::rejection::JsonRejection> for AppError {
 #[derive(axum::extract::FromRequest)]
 #[from_request(via(axum::Json), rejection(AppError))]
 pub struct AppJson<T>(pub T);
+
+/// Axum responde en texto y en inglés cuando la dirección no existe o un parámetro no se puede leer
+/// (`/empresas/abc/turnos`): se pasa al mismo formato que el resto de los errores.
+pub async fn errores_en_json(res: Response) -> Response {
+    let status = res.status();
+    let es_json = res
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
+    if es_json || !(status.is_client_error() || status.is_server_error()) {
+        return res;
+    }
+    let mensaje = match status {
+        StatusCode::NOT_FOUND => "Esa dirección no existe",
+        StatusCode::METHOD_NOT_ALLOWED => "Esa operación no está permitida",
+        s if s.is_client_error() => DATO_INVALIDO,
+        _ => "Error interno",
+    };
+    (status, Json(json!({ "error": mensaje }))).into_response()
+}

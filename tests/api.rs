@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use tower::ServiceExt;
 
-use tl360_backend::agenda::{ahora_local, nombre_dia};
+use tl360_backend::agenda::{ahora_local, es_feriado, nombre_dia};
 use tl360_backend::cloudinary::Cloudinary;
 use tl360_backend::auth_extractor::{decode_token, Claims};
 use tl360_backend::{recordatorios, routes, state::AppState};
@@ -161,10 +161,10 @@ async fn poner_horario(pool: &PgPool, empresa: i32, dia: &str, ini: (u32, u32), 
         .unwrap();
 }
 
-/// Próxima fecha con ese día de la semana, al menos `desde_dias` días hacia adelante (hora local).
+/// Próxima fecha hábil con ese día de la semana, al menos `desde_dias` días hacia adelante (hora local).
 fn fecha(dia: Weekday, desde_dias: i64) -> NaiveDate {
     let mut f = ahora_local().date() + Duration::days(desde_dias);
-    while f.weekday() != dia {
+    while f.weekday() != dia || es_feriado(f) {
         f += Duration::days(1);
     }
     f
@@ -839,7 +839,100 @@ async fn un_json_invalido_responde_con_un_error_en_json(pool: PgPool) {
     let app = app(pool);
     let (st, v) = enviar(&app, "POST", "/api/auth/login", None, Some("{malo".into())).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert!(v["error"].as_str().unwrap().contains("JSON"));
+    assert_eq!(v["error"], "Falta algún dato o tiene un formato inválido");
+
+    // Lo que responde Axum por su cuenta (parámetros ilegibles, rutas que no existen) también.
+    for (uri, esperado) in [
+        ("/api/empresas?limit=abc", StatusCode::BAD_REQUEST),
+        ("/api/empresas/abc/telefonos", StatusCode::BAD_REQUEST),
+        ("/api/no-existe", StatusCode::NOT_FOUND),
+    ] {
+        let (st, v) = call(&app, "GET", uri, None, None).await;
+        assert_eq!(st, esperado, "{uri}");
+        assert!(v["error"].is_string(), "{uri}: {v}");
+    }
+}
+
+/// Textos que PostgreSQL no puede guardar y fechas fuera de toda lógica: se rechazan, no rompen.
+#[sqlx::test(migrations = "./migrations")]
+async fn los_datos_absurdos_no_rompen_el_servidor(pool: PgPool) {
+    let e = escenario(pool.clone()).await;
+    let (st, _) = call(
+        &e.app,
+        "POST",
+        "/api/auth/register",
+        None,
+        Some(json!({ "nombre": "A\u{0}na", "email": "ana@x.com", "contraseña": "Clave1234", "telefono": "2392411111" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "carácter nulo");
+    let uri = format!("/api/empresas/{}/resumen?hasta=-262143-01-01", e.empresa);
+    let (st, _) = call(&e.app, "GET", &uri, Some(&e.dueno.token), None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "la fecha mínima no desborda");
+    for lejos in ["2099-03-03", "+262142-12-31"] {
+        let cuerpo = json!({ "empresa_id": e.empresa, "fecha": lejos, "hora": "09:00" });
+        let (st, v) = call(&e.app, "POST", "/api/turnos/reservar", Some(&e.cliente.token), Some(cuerpo)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{lejos}: {v}");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn dos_registros_simultaneos_del_mismo_correo_crean_una_sola_cuenta(pool: PgPool) {
+    let app = app(pool);
+    let alta = || {
+        call(
+            &app,
+            "POST",
+            "/api/auth/register",
+            None,
+            Some(json!({ "nombre": "Ana", "email": "ana@x.com", "contraseña": "Clave1234", "telefono": "2392411111" })),
+        )
+    };
+    let (a, b, c) = tokio::join!(alta(), alta(), alta());
+    let mut estados = [a.0, b.0, c.0];
+    estados.sort();
+    assert_eq!(estados, [StatusCode::CREATED, StatusCode::CONFLICT, StatusCode::CONFLICT]);
+}
+
+/// Editar desde Administración manda solo algunos campos: la duración del turno se conserva.
+#[sqlx::test(migrations = "./migrations")]
+async fn el_superadmin_edita_un_comercio_sin_perder_la_duracion_ni_dejarlo_sin_dueno(pool: PgPool) {
+    let e = escenario(pool.clone()).await;
+    sqlx::query("UPDATE empresa SET duracion_turno_min = 45 WHERE id = $1")
+        .bind(e.empresa)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let uri = format!("/api/empresas/{}", e.empresa);
+    let mut cuerpo = json!({ "nombre": "Otro nombre", "direccion": "Calle 1", "rubro_id": e.rubro });
+    let (st, v) = call(&e.app, "PUT", &uri, Some(&e.superadmin.token), Some(cuerpo.clone())).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["duracion_turno_min"], 45);
+    for malo in [e.cliente.id, 999_999] {
+        cuerpo["usuario_id"] = json!(malo);
+        let (st, v) = call(&e.app, "PUT", &uri, Some(&e.superadmin.token), Some(cuerpo.clone())).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error"], "El dueño tiene que ser una cuenta de comercio");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn cambiar_el_cuit_verificado_apaga_el_sello(pool: PgPool) {
+    let e = escenario(pool.clone()).await;
+    sqlx::query("UPDATE empresa SET cuit = '20123456786', verificado = true, verificado_estado = 'verificado' WHERE id = $1")
+        .bind(e.empresa)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let uri = format!("/api/empresas/{}", e.empresa);
+    let ficha = |cuit: &str| json!({ "nombre": "Local", "direccion": "Calle 1", "rubro_id": e.rubro, "cuit": cuit });
+    let (st, v) = call(&e.app, "PUT", &uri, Some(&e.dueno.token), Some(ficha("20123456786"))).await;
+    assert_eq!((st, &v["verificado"]), (StatusCode::OK, &json!(true)), "el mismo CUIT lo conserva");
+    let (st, _) = call(&e.app, "PUT", &uri, Some(&e.dueno.token), Some(ficha("11111111111"))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "dígito verificador");
+    let (st, v) = call(&e.app, "PUT", &uri, Some(&e.dueno.token), Some(ficha("30-50001091-2"))).await;
+    assert_eq!((st, &v["verificado"]), (StatusCode::OK, &json!(false)), "{v}");
+    assert_eq!(v["verificado_estado"], "sin_solicitar");
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -3061,9 +3154,17 @@ async fn las_publicidades_las_carga_el_dueno_y_las_aprueba_el_superadmin(pool: P
     let mut vencida = nueva.clone();
     vencida["fecha_inicio"] = json!("2020-01-01");
     vencida["fecha_fin"] = json!("2020-01-31");
+    let (st, _) = post(Some(&e.superadmin.token), vencida.clone()).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "no se carga una que ya venció");
+    vencida["fecha_fin"] = json!(ahora_local().date());
     let (st, v) = post(Some(&e.superadmin.token), vencida).await;
     assert_eq!(st, StatusCode::CREATED);
     assert_eq!(v["estado"], "aprobada", "la que carga el superadmin nace aprobada");
+    sqlx::query("UPDATE publicidad SET fecha_fin = '2020-01-31' WHERE id = $1::int4")
+        .bind(v["id"].as_str().unwrap().parse::<i32>().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
     assert_eq!(total_de(&call(&e.app, "GET", "/api/publicidades", None, None).await.1), 1);
 
     // El dueño puede darla de baja, pero no reabrirla si no fue rechazada.
@@ -4171,6 +4272,136 @@ async fn el_mapa_devuelve_solo_comercios_geolocalizados_y_filtra_por_rubro(pool:
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn el_comercio_marca_la_asistencia_de_los_turnos_pasados(pool: PgPool) {
+    let e = escenario(pool.clone()).await;
+    let otro = crear_usuario(&pool, "otro-dueno@test.com", "admin").await;
+    let hoy = ahora_local().date();
+    let mut ids = Vec::new();
+    for (fecha, hora, estado) in [
+        (hoy - Duration::days(1), "10:00", 1),
+        (hoy - Duration::days(1), "11:00", 2),
+        (hoy + Duration::days(1), "10:00", 1),
+    ] {
+        ids.push(
+            sqlx::query_scalar::<_, i32>(
+                "INSERT INTO turno (empresa_id, usuario_id, fecha, hora, estado_turno_id) \
+                 VALUES ($1, $2, $3, $4::time, $5) RETURNING id",
+            )
+            .bind(e.empresa)
+            .bind(e.cliente.id)
+            .bind(fecha)
+            .bind(hora)
+            .bind(estado as i16)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        );
+    }
+    let (pasado, cancelado, futuro) = (ids[0], ids[1], ids[2]);
+    let marcar = |id: i32, token: String, estado: &'static str| {
+        let app = e.app.clone();
+        async move {
+            let uri = format!("/api/turnos/{id}/estado");
+            call(&app, "PUT", &uri, Some(&token), Some(json!({ "estado": estado }))).await.0
+        }
+    };
+    let dueno = e.dueno.token.clone();
+
+    // El turno pasado se ve aparte de los próximos, sin los cancelados.
+    let uri = format!("/api/empresas/{}/turnos", e.empresa);
+    let (_, proximos) = call(&e.app, "GET", &uri, Some(&dueno), None).await;
+    assert_eq!(proximos.as_array().unwrap().len(), 1);
+    assert_eq!(proximos[0]["id"], futuro);
+    let (_, previos) = call(&e.app, "GET", &format!("{uri}?anteriores=true"), Some(&dueno), None).await;
+    assert_eq!(previos.as_array().unwrap().len(), 1);
+    assert_eq!(previos[0]["id"], pasado);
+
+    assert_eq!(marcar(pasado, e.cliente.token.clone(), "completado").await, StatusCode::FORBIDDEN);
+    assert_eq!(marcar(pasado, otro.token.clone(), "completado").await, StatusCode::FORBIDDEN);
+    assert_eq!(marcar(pasado, dueno.clone(), "cancelado").await, StatusCode::BAD_REQUEST);
+    assert_eq!(marcar(futuro, dueno.clone(), "completado").await, StatusCode::BAD_REQUEST, "todavía no pasó");
+    assert_eq!(marcar(cancelado, dueno.clone(), "completado").await, StatusCode::BAD_REQUEST);
+    assert_eq!(marcar(999_999, dueno.clone(), "completado").await, StatusCode::NOT_FOUND);
+
+    // Se puede corregir, y el resumen lo refleja.
+    let resumen = format!("/api/empresas/{}/resumen", e.empresa);
+    assert_eq!(marcar(pasado, dueno.clone(), "no_asistio").await, StatusCode::OK);
+    let (_, r) = call(&e.app, "GET", &resumen, Some(&dueno), None).await;
+    assert_eq!((&r["turnos"]["no_asistio"], &r["turnos"]["completados"]), (&json!(1), &json!(0)));
+    assert_eq!(marcar(pasado, dueno.clone(), "completado").await, StatusCode::OK);
+    let (_, r) = call(&e.app, "GET", &resumen, Some(&dueno), None).await;
+    assert_eq!((&r["turnos"]["no_asistio"], &r["turnos"]["completados"]), (&json!(0), &json!(1)));
+
+    // Quien ya calificó estuvo: no se lo puede marcar ausente.
+    let (st, _) = call(
+        &e.app,
+        "POST",
+        &format!("/api/empresas/{}/calificaciones", e.empresa),
+        Some(&e.cliente.token),
+        Some(json!({ "turno_id": pasado, "puntaje": 4 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(marcar(pasado, dueno, "no_asistio").await, StatusCode::CONFLICT);
+}
+
+/// Los feriados se rechazan en el servidor, no solo en la pantalla.
+/// Tope para que un cliente no acapare la agenda; cancelar libera lugar y otro cliente no se ve afectado.
+#[sqlx::test(migrations = "./migrations")]
+async fn un_cliente_tiene_hasta_tres_turnos_proximos_por_comercio(pool: PgPool) {
+    let e = escenario(pool.clone()).await;
+    let otro = crear_usuario(&pool, "otro-cliente@x.com", "cliente").await;
+    let martes = fecha(Weekday::Tue, 7);
+    let reservar = |token: String, hora: &'static str| {
+        let (app, cuerpo) = (e.app.clone(), reserva(e.empresa, martes, hora));
+        async move { call(&app, "POST", "/api/turnos/reservar", Some(&token), Some(cuerpo)).await }
+    };
+    let mut ultimo = 0;
+    for hora in ["09:00", "09:30", "10:00"] {
+        let (st, v) = reservar(e.cliente.token.clone(), hora).await;
+        assert_eq!(st, StatusCode::OK, "{hora}: {v}");
+        ultimo = v["id"].as_i64().unwrap();
+    }
+    let (st, v) = reservar(e.cliente.token.clone(), "10:30").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("Ya tenés 3 turnos próximos"));
+    assert_eq!(reservar(otro.token.clone(), "10:30").await.0, StatusCode::OK);
+
+    let uri = format!("/api/turnos/cancelar/{ultimo}");
+    assert_eq!(call(&e.app, "DELETE", &uri, Some(&e.cliente.token), None).await.0, StatusCode::OK);
+    assert_eq!(reservar(e.cliente.token.clone(), "11:00").await.0, StatusCode::OK);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn no_se_reserva_en_un_feriado(pool: PgPool) {
+    let e = escenario(pool.clone()).await;
+    let hoy = ahora_local().date();
+    let navidad = (0..2)
+        .map(|n| NaiveDate::from_ymd_opt(hoy.year() + n, 12, 25).unwrap())
+        .find(|f| *f > hoy)
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO horario_empresa (empresa_id, dia_semana, hora_inicio, hora_fin) \
+         VALUES ($1, $2, '09:00', '12:00') ON CONFLICT DO NOTHING",
+    )
+    .bind(e.empresa)
+    .bind(nombre_dia(navidad))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (st, v) = call(
+        &e.app,
+        "POST",
+        "/api/turnos/reservar",
+        Some(&e.cliente.token),
+        Some(reserva(e.empresa, navidad, "10:00")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("feriado"), "{v}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn el_resumen_del_comercio_se_calcula_para_el_periodo_pedido(pool: PgPool) {
     let e = escenario(pool.clone()).await;
     let hoy = ahora_local().date();
@@ -5112,7 +5343,9 @@ async fn los_datos_de_la_verificacion_comercial_solo_los_ven_el_dueno_y_el_super
         let propia = lista.as_array().unwrap().iter().find(|x| x["id"] == e.empresa).unwrap();
         assert!(propia.get("cuit").is_none() && propia.get("motivo_rechazo").is_none(), "{quien} (listado)");
         let (st, _) = call(&e.app, "GET", "/api/empresas?verificado_estado=rechazado", token.map(|t| t.as_str()), None).await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "{quien} no puede listar la bandeja de moderación");
+        // Sin sesión (o con la sesión vencida) es 401: el front cierra la sesión y pide ingresar.
+        let esperado = if token.is_some() { StatusCode::FORBIDDEN } else { StatusCode::UNAUTHORIZED };
+        assert_eq!(st, esperado, "{quien} no puede listar la bandeja de moderación");
     }
     for token in [&e.dueno.token, &e.superadmin.token] {
         let (_, v) = call(&e.app, "GET", &ficha, Some(token), None).await;
@@ -5146,6 +5379,11 @@ async fn eliminar_la_cuenta_libera_turnos_futuros_y_anonimiza_los_pasados(pool: 
     };
     let pasado = turno(-3).await;
     let futuro = turno(3).await;
+    // Haber calificado un turno no puede impedir la baja.
+    let calificaciones = format!("/api/empresas/{}/calificaciones", e.empresa);
+    let resena = json!({ "turno_id": pasado, "puntaje": 5 });
+    let (st, _) = call(&e.app, "POST", &calificaciones, Some(&e.cliente.token), Some(resena)).await;
+    assert_eq!(st, StatusCode::OK);
     let url = "/api/usuarios/yo/eliminar";
 
     let (st, _) = call(
@@ -5381,11 +5619,15 @@ async fn cada_servicio_ocupa_su_duracion_en_la_agenda_de_su_profesional(pool: Pg
     .await;
     let (color, corte) = (v["servicios"][0]["id"].clone(), v["servicios"][1]["id"].clone());
     let (ana, beto) = (v["profesionales"][0]["id"].clone(), v["profesionales"][1]["id"].clone());
+    // Dos clientes, para no llegar al tope de turnos próximos de uno solo.
+    let otra = crear_usuario(&pool, "otra@test.com", "cliente").await;
     let r = |hora: &str, servicio: &Value, profesional: Value| {
+        let con_ana = profesional == ana || profesional.is_null();
         let mut cuerpo = reserva(e.empresa, f, hora);
         cuerpo["servicio_id"] = servicio.clone();
         cuerpo["profesional_id"] = profesional;
-        let (app, t) = (e.app.clone(), e.cliente.token.clone());
+        let cliente = if con_ana { &e.cliente } else { &otra };
+        let (app, t) = (e.app.clone(), cliente.token.clone());
         async move {
             let (s, v) = call(&app, "POST", "/api/turnos/reservar", Some(&t), Some(cuerpo)).await;
             (s, v["id"].as_i64())

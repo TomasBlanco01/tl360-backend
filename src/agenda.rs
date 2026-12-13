@@ -4,6 +4,13 @@ use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, 
 /// Paso de la grilla cuando el comercio no definió `duracion_turno_min` (el front usa el mismo).
 pub const PASO_POR_DEFECTO_MIN: i32 = 30;
 
+/// Hasta cuántos días antes se puede reservar (el front usa el mismo).
+pub const MAX_DIAS_ANTICIPACION: i64 = 365;
+
+/// Turnos próximos que un cliente puede tener a la vez en un mismo comercio, para que nadie acapare la
+/// agenda. El comercio puede agendarle más desde el mostrador.
+pub const MAX_TURNOS_PROXIMOS: i64 = 3;
+
 /// Hora local de Argentina (UTC-3 todo el año).
 pub fn ahora_local() -> NaiveDateTime {
     (Utc::now() - Duration::hours(3)).naive_utc()
@@ -21,11 +28,58 @@ pub fn nombre_dia(fecha: NaiveDate) -> &'static str {
     }
 }
 
+/// Domingo de Pascua (algoritmo gregoriano anónimo): Carnaval y Viernes Santo dependen de él.
+fn pascua(anio: i32) -> NaiveDate {
+    let (a, b, c) = (anio % 19, anio / 100, anio % 100);
+    let h = (19 * a + b - b / 4 - (8 * b + 13) / 25 + 15) % 30;
+    let i = (a + 11 * h) / 319;
+    let j = (2 * (b % 4) + 2 * (c / 4) - c % 4 - h + i + 32) % 7;
+    let mes = (h - i + j + 90) / 25;
+    let dia = (h - i + j + mes + 19) % 32;
+    NaiveDate::from_ymd_opt(anio, mes as u32, dia as u32).expect("fecha de Pascua válida")
+}
+
+/// Feriado nacional (Ley 27.399): los fijos, Carnaval, Viernes Santo y los trasladables, que si caen
+/// martes o miércoles pasan al lunes anterior y si caen jueves o viernes, al siguiente. El front usa
+/// la misma regla.
+/// shortcut: no incluye puentes turísticos ni feriados por decreto; si hacen falta, tabla de feriados.
+pub fn es_feriado(fecha: NaiveDate) -> bool {
+    const FIJOS: [(u32, u32); 9] = [
+        (1, 1),
+        (24, 3),
+        (2, 4),
+        (1, 5),
+        (25, 5),
+        (20, 6),
+        (9, 7),
+        (8, 12),
+        (25, 12),
+    ];
+    const TRASLADABLES: [(u32, u32); 4] = [(17, 6), (17, 8), (12, 10), (20, 11)];
+    if FIJOS.contains(&(fecha.day(), fecha.month()))
+        || [-48, -47, -2].contains(&(fecha - pascua(fecha.year())).num_days())
+    {
+        return true;
+    }
+    TRASLADABLES.iter().any(|&(dia, mes)| {
+        NaiveDate::from_ymd_opt(fecha.year(), mes, dia).is_some_and(|original| {
+            let corrimiento = match original.weekday() {
+                Weekday::Tue => -1,
+                Weekday::Wed => -2,
+                Weekday::Thu => 4,
+                Weekday::Fri => 3,
+                _ => 0,
+            };
+            fecha == original + Duration::days(corrimiento)
+        })
+    })
+}
+
 pub fn minutos(t: NaiveTime) -> i32 {
     (t.hour() * 60 + t.minute()) as i32
 }
 
-/// Un turno es válido si el comercio atiende ese día, el horario cae dentro de una franja,
+/// Un turno es válido si no es feriado, el comercio atiende ese día, el horario cae dentro de una franja,
 /// entra completo antes del cierre y coincide con la grilla (inicio de franja + múltiplos de la
 /// duración del turno). `duracion_min` es la del servicio elegido: un color de 90 min se ofrece a las
 /// 09:00, 10:30, 12:00. Sin servicio, el turno dura un paso del comercio (`paso_min`).
@@ -39,6 +93,12 @@ pub fn validar_slot(
 ) -> Result<(), String> {
     if fecha.and_time(hora) <= ahora {
         return Err("El horario del turno ya pasó".into());
+    }
+    if fecha - ahora.date() > Duration::days(MAX_DIAS_ANTICIPACION) {
+        return Err("Solo se puede reservar hasta un año antes".into());
+    }
+    if es_feriado(fecha) {
+        return Err("Ese día es feriado nacional: no se toman turnos".into());
     }
     if franjas_del_dia.is_empty() {
         return Err(format!(
@@ -97,9 +157,9 @@ mod tests {
     fn ahora() -> NaiveDateTime {
         d(2026, 10, 5).and_time(t(8, 0))
     }
-    // Lunes de la semana siguiente
+    // Un lunes hábil (el 12 de octubre es feriado)
     fn lunes() -> NaiveDate {
-        d(2026, 10, 12)
+        d(2026, 10, 19)
     }
     fn franjas() -> Vec<(NaiveTime, NaiveTime)> {
         vec![(t(9, 0), t(12, 0)), (t(16, 0), t(20, 0))]
@@ -121,6 +181,43 @@ mod tests {
                 "{h}"
             );
         }
+    }
+
+    #[test]
+    fn reconoce_los_feriados_nacionales() {
+        for (a, m, dia) in [
+            (2026, 12, 25),
+            (2027, 1, 1),
+            (2026, 2, 16), // lunes de Carnaval
+            (2026, 2, 17),
+            (2026, 4, 3),   // Viernes Santo
+            (2026, 6, 15),  // Güemes: el 17 es miércoles
+            (2026, 10, 12), // cae lunes
+            (2026, 11, 23), // Soberanía: el 20 es viernes
+            (2025, 11, 24), // el 20 es jueves
+            (2025, 6, 16),  // el 17 es martes
+        ] {
+            assert!(es_feriado(d(a, m, dia)), "{a}-{m}-{dia}");
+        }
+        // el día original de un feriado trasladado es hábil
+        for (a, m, dia) in [
+            (2026, 6, 17),
+            (2026, 11, 20),
+            (2026, 12, 24),
+            (2026, 10, 19),
+        ] {
+            assert!(!es_feriado(d(a, m, dia)), "{a}-{m}-{dia}");
+        }
+        let e = validar_slot(
+            d(2026, 12, 25),
+            t(10, 0),
+            Some(30),
+            None,
+            &franjas(),
+            ahora(),
+        )
+        .unwrap_err();
+        assert!(e.contains("feriado"), "{e}");
     }
 
     #[test]
@@ -166,7 +263,15 @@ mod tests {
     fn rechaza_el_pasado() {
         let hoy = d(2026, 10, 5);
         assert!(validar_slot(hoy, t(9, 0), Some(30), None, &franjas(), ahora()).is_ok());
-        assert!(validar_slot(hoy, t(8, 0), Some(30), None, &[(t(8, 0), t(12, 0))], ahora()).is_err());
+        assert!(validar_slot(
+            hoy,
+            t(8, 0),
+            Some(30),
+            None,
+            &[(t(8, 0), t(12, 0))],
+            ahora()
+        )
+        .is_err());
         assert!(validar_slot(d(2020, 1, 6), t(9, 0), Some(30), None, &franjas(), ahora()).is_err());
     }
 
